@@ -1,0 +1,16 @@
+[package]
+name = "swiftview-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "swiftview"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+swiftview-core = { path = "../core" }
+swiftview-win32-ui = { path = "../win32_ui" }
