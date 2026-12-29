@@ -1,0 +1,483 @@
+//! Main window `AppController` core state, navigation, preload orchestration,
+//! debounced SSD-friendly config persistence, and low-power minimize lifecycle.
+
+mod commands;
+mod render_pass;
+mod window_ops;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use swiftview_core::cache::{PageCache, PreloadPool, PreloadWindow};
+use swiftview_core::config::{AppConfig, DefaultViewPreset, DefaultZoomPreset};
+use swiftview_core::source::{ImageSource, open_source_sorted};
+use swiftview_core::viewport::{
+    AlignOnOpen, StripLayout, ViewMode, ViewportAction, ViewportController, ZoomMode, step_page,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, PostMessageW, PostQuitMessage, SetTimer, WINDOWPLACEMENT, WM_APP, WM_SYSCOMMAND,
+    WS_OVERLAPPEDWINDOW,
+};
+use windows::core::Result as WinResult;
+
+use crate::context_menu::DarkContextMenu;
+use crate::graphics::{GraphicsContext, WindowSwapTarget};
+use crate::overlay::{HitTarget, OverlayLayout};
+use crate::renderer::GpuTextureCache;
+use crate::settings::SettingsWindow;
+use crate::widgets::UiTextFormats;
+
+pub const WM_APP_DECODE_READY: u32 = WM_APP + 1;
+pub const WM_APP_TOGGLE_FULLSCREEN: u32 = WM_APP + 2;
+pub const WM_APP_SYNC_TOPMOST: u32 = WM_APP + 3;
+pub static IS_FULLSCREEN_FLAG: AtomicBool = AtomicBool::new(false);
+pub const TIMER_ANIMATION: usize = 1;
+pub const TIMER_SLIDESHOW: usize = 2;
+pub const TIMER_TOAST: usize = 3;
+pub const TIMER_CONFIG_SAVE: usize = 4;
+const CONFIG_DEBOUNCE_MS: u32 = 800;
+
+pub struct AppController {
+    pub hwnd: HWND,
+    pub gfx: GraphicsContext,
+    pub target: WindowSwapTarget,
+    pub fmts: UiTextFormats,
+    pub gpu_cache: GpuTextureCache,
+    pub config: AppConfig,
+    pub page_cache: PageCache,
+    pub preload_pool: Option<PreloadPool>,
+    pub viewport: ViewportController,
+
+    pub source: Option<Arc<dyn ImageSource>>,
+    pub source_id: u64,
+    pub current_index: usize,
+    pub view_mode: ViewMode,
+    pub strip_layout: StripLayout,
+    pub strip_scroll_y: f32,
+    pub page_dims: HashMap<usize, (u32, u32)>,
+    pub pending_align: AlignOnOpen,
+
+    pub anim_frame_idx: usize,
+    pub show_thumbs: bool,
+    pub show_exif: bool,
+    pub slideshow_active: bool,
+    pub is_fullscreen: bool,
+    pub saved_placement: WINDOWPLACEMENT,
+    pub saved_style: u32,
+    pub hdr_active: bool,
+
+    pub cursor_dip: (f32, f32),
+    pub hovered: HitTarget,
+    pub scrubbing: bool,
+    pub rmb_down: bool,
+    pub rmb_used_for_zoom: bool,
+    pub context_menu: Option<DarkContextMenu>,
+    pub toast_text: Option<String>,
+    pub toast_until: Option<Instant>,
+    pub start_instant: Instant,
+    pub last_layout: Option<OverlayLayout>,
+    pub settings_win: Option<Box<SettingsWindow>>,
+    pub is_minimized: bool,
+    config_dirty: bool,
+    last_saved_toml: String,
+}
+
+impl AppController {
+    pub fn new(hwnd: HWND, dpi: f32) -> WinResult<Self> {
+        let mut gfx = GraphicsContext::new()?;
+        let config = AppConfig::load_or_default();
+        let hdr_active = config.performance.enable_hdr && gfx.is_hdr_supported_for_hwnd(hwnd);
+        let target = WindowSwapTarget::create(&gfx, hwnd, dpi, hdr_active)?;
+        gfx.sync_max_tile_size(&target.dc);
+        let fmts = UiTextFormats::new(&gfx.dwrite_factory)?;
+        let page_cache = PageCache::new(config.cache_budget_bytes());
+        let gpu_budget = config.cache_budget_bytes().min(512 * 1024 * 1024);
+        let last_saved_toml = config.serialize_pretty().unwrap_or_default();
+        let strip_gap = config.view.strip_gap_px as f32;
+        let mut viewport = ViewportController::new(target.width_px as f32, target.height_px as f32);
+        apply_default_zoom_preset(&mut viewport, &config, 0);
+        let view_mode = default_view_mode_from_cfg(&config);
+
+        if config.general.always_on_top {
+            post_app_msg(hwnd, WM_APP_SYNC_TOPMOST);
+        }
+
+        Ok(Self {
+            hwnd,
+            gfx,
+            target,
+            fmts,
+            gpu_cache: GpuTextureCache::new(16, gpu_budget),
+            config,
+            page_cache,
+            preload_pool: None,
+            viewport,
+            source: None,
+            source_id: 0,
+            current_index: 0,
+            view_mode,
+            strip_layout: StripLayout::new(0, 900.0, strip_gap),
+            strip_scroll_y: 0.0,
+            page_dims: HashMap::new(),
+            pending_align: AlignOnOpen::Top,
+            anim_frame_idx: 0,
+            show_thumbs: false,
+            show_exif: false,
+            slideshow_active: false,
+            is_fullscreen: false,
+            saved_placement: WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..WINDOWPLACEMENT::default()
+            },
+            saved_style: WS_OVERLAPPEDWINDOW.0,
+            hdr_active,
+            cursor_dip: (-100.0, -100.0),
+            hovered: HitTarget::None,
+            scrubbing: false,
+            rmb_down: false,
+            rmb_used_for_zoom: false,
+            context_menu: None,
+            toast_text: None,
+            toast_until: None,
+            start_instant: Instant::now(),
+            last_layout: None,
+            settings_win: None,
+            is_minimized: false,
+            config_dirty: false,
+            last_saved_toml,
+        })
+    }
+
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    pub fn invalidate(&self) {
+        // SAFETY: Invalidating client rect triggers a single batched WM_PAINT.
+        unsafe {
+            let _ok = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// Synchronizes DXGI swapchain, DPI, and viewport dimensions cleanly on resize or DPI change.
+    pub fn sync_surface_size(&mut self, width_px: u32, height_px: u32, dpi: f32) {
+        if width_px == 0 || height_px == 0 {
+            return;
+        }
+        let safe_dpi = dpi.max(96.0);
+        let unchanged = width_px == self.target.width_px
+            && height_px == self.target.height_px
+            && (safe_dpi - self.target.dpi).abs() < 0.1;
+        if unchanged {
+            return;
+        }
+
+        if self
+            .target
+            .resize(&self.gfx, width_px, height_px, safe_dpi)
+            .is_err()
+            && let Ok(rebuilt) =
+                WindowSwapTarget::create(&self.gfx, self.hwnd, safe_dpi, self.hdr_active)
+        {
+            self.target = rebuilt;
+        }
+        self.viewport
+            .set_viewport_size(width_px as f32, height_px as f32);
+        self.strip_layout
+            .set_strip_width((width_px as f32).min(1100.0));
+        self.context_menu = None;
+    }
+
+    /// Marks config dirty and schedules a debounced (800ms) SSD-friendly disk save.
+    pub fn mark_config_dirty(&mut self) {
+        self.config_dirty = true;
+        // SAFETY: Resetting one-shot debounce timer on UI thread to coalesce rapid setting clicks.
+        unsafe {
+            let _t = SetTimer(Some(self.hwnd), TIMER_CONFIG_SAVE, CONFIG_DEBOUNCE_MS, None);
+        }
+    }
+
+    /// Flushes pending config changes to disk ONLY if serialized TOML actually differs
+    /// from the last persisted snapshot (zero disk reads or writes when unchanged).
+    pub fn flush_config_if_dirty(&mut self) {
+        // SAFETY: Stopping pending debounce timer before flushing.
+        unsafe {
+            let _k = KillTimer(Some(self.hwnd), TIMER_CONFIG_SAVE);
+        }
+        if !self.config_dirty {
+            return;
+        }
+        self.config_dirty = false;
+        let Ok(serialized) = self.config.serialize_pretty() else {
+            return;
+        };
+        if serialized == self.last_saved_toml {
+            return;
+        }
+        if let Ok(path) = AppConfig::default_config_path()
+            && AppConfig::save_serialized_to(&serialized, &path).is_ok()
+        {
+            self.last_saved_toml = serialized;
+        }
+    }
+
+    /// Enters low-power idle state when minimized: pauses timers, flushes pending config,
+    /// and releases rebuildable GPU textures + non-pinned preloaded pages.
+    pub fn on_minimized(&mut self) {
+        if self.is_minimized {
+            return;
+        }
+        self.is_minimized = true;
+        self.flush_config_if_dirty();
+        // SAFETY: Killing periodic animation and slideshow timers so minimized app wakes 0 times/s.
+        unsafe {
+            let _k1 = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
+            let _k2 = KillTimer(Some(self.hwnd), TIMER_SLIDESHOW);
+        }
+        if self.config.performance.release_gpu_on_minimize {
+            let pinned = self.pinned_keys();
+            self.gpu_cache.clear();
+            self.page_cache.trim_keep_pinned(&pinned);
+            self.gfx.flush_deferred_releases();
+        }
+    }
+
+    /// Restores active timers and preload window cleanly when returning from minimized state.
+    pub fn on_restored_if_minimized(&mut self) {
+        if !self.is_minimized {
+            return;
+        }
+        self.is_minimized = false;
+        self.update_animation_timer();
+        if self.slideshow_active {
+            // SAFETY: Resuming active slideshow timer after restore.
+            unsafe {
+                let _t = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_SLIDESHOW,
+                    self.config.files.slideshow_interval_ms,
+                    None,
+                );
+            }
+        }
+        self.request_current_window();
+    }
+
+    pub fn show_toast(&mut self, msg: impl Into<String>) {
+        if !self.config.view.show_toast {
+            return;
+        }
+        self.toast_text = Some(msg.into());
+        self.toast_until = Some(Instant::now() + Duration::from_millis(2400));
+        // SAFETY: Setting one-shot toast expiration timer on UI thread.
+        unsafe {
+            let _t = SetTimer(Some(self.hwnd), TIMER_TOAST, 2500, None);
+        }
+        self.invalidate();
+    }
+
+    pub fn open_path(&mut self, path: &Path) {
+        let sort_order = self.config.general.sort_order;
+        match open_source_sorted(path, self.config.files.enable_archives, sort_order) {
+            Ok((boxed_src, focus_idx)) => {
+                if boxed_src.is_empty() {
+                    self.show_toast("資料夾或壓縮檔內沒有支援的圖片");
+                    return;
+                }
+                self.install_source(Arc::from(boxed_src), focus_idx, Some(path));
+            }
+            Err(err) => self.show_toast(format!("無法開啟：{err}")),
+        }
+    }
+
+    pub(super) fn install_source(
+        &mut self,
+        arc_src: Arc<dyn ImageSource>,
+        focus_idx: usize,
+        recent: Option<&Path>,
+    ) {
+        let prev_id = self.source_id;
+        self.source_id = self.source_id.saturating_add(1);
+        self.page_cache.remove_source(prev_id);
+        self.gpu_cache.remove_source(prev_id);
+        self.page_dims.clear();
+
+        let total = arc_src.len();
+        self.source = Some(arc_src);
+        self.current_index = focus_idx.min(total.saturating_sub(1));
+        let gap = self.config.view.strip_gap_px as f32;
+        self.strip_layout = StripLayout::new(total, (self.target.width_px as f32).min(1100.0), gap);
+        self.strip_scroll_y = 0.0;
+        self.pending_align = AlignOnOpen::Top;
+        self.anim_frame_idx = 0;
+
+        if !self.config.general.skip_save_recent
+            && let Some(p) = recent
+        {
+            self.config.push_recent(&p.to_string_lossy());
+            self.mark_config_dirty();
+        }
+        self.request_current_window();
+        self.invalidate();
+    }
+
+    pub fn request_current_window(&mut self) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let opts = self.decode_options();
+        let window = PreloadWindow {
+            center: self.current_index,
+            before: self.config.performance.preload_before,
+            after: self.config.performance.preload_after,
+        };
+        let hwnd = self.hwnd;
+        let pool = self
+            .preload_pool
+            .get_or_insert_with(|| PreloadPool::new(3, Some(make_decode_wake_cb(hwnd))));
+        let _gen = pool.advance_generation();
+        pool.schedule_window(self.source_id, src, window, opts, &self.page_cache);
+    }
+
+    pub fn on_decode_ready(&mut self) {
+        let Some(pool) = &mut self.preload_pool else {
+            return;
+        };
+        let results = pool.poll_results();
+        if results.is_empty() {
+            return;
+        }
+        let pinned = self.pinned_keys();
+        let mut need_redraw = false;
+
+        for res in results {
+            if res.source_id != self.source_id {
+                continue;
+            }
+            match res.outcome {
+                Ok(img) => {
+                    let (w, h) = (img.width(), img.height());
+                    self.page_dims.insert(res.index, (w, h));
+                    let delta =
+                        self.strip_layout
+                            .update_page_dims(res.index, w, h, self.strip_scroll_y);
+                    self.strip_scroll_y = (self.strip_scroll_y + delta).max(0.0);
+                    self.page_cache
+                        .insert(res.source_id, res.index, img, &pinned);
+                    if self.is_index_visible(res.index) {
+                        self.sync_viewport_for_current();
+                        self.update_animation_timer();
+                        need_redraw = true;
+                    }
+                }
+                Err(msg) => {
+                    if res.index == self.current_index {
+                        self.show_toast(format!("解碼失敗：{msg}"));
+                    }
+                }
+            }
+        }
+        if need_redraw {
+            self.invalidate();
+        }
+    }
+
+    pub fn navigate_to(&mut self, index: usize, align: AlignOnOpen) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        if src.is_empty() {
+            return;
+        }
+        let clamped = index.min(src.len().saturating_sub(1));
+        self.current_index = clamped;
+        self.pending_align = align;
+        self.anim_frame_idx = 0;
+
+        if self.view_mode == ViewMode::Strip
+            && let Some((top, _)) = self.strip_layout.page_rect_y(clamped)
+        {
+            self.strip_scroll_y = top;
+        }
+        self.sync_viewport_for_current();
+        self.update_animation_timer();
+        self.request_current_window();
+        self.invalidate();
+    }
+
+    pub fn navigate_delta(&mut self, delta: i32, align: AlignOnOpen) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let next = step_page(
+            self.view_mode,
+            self.current_index,
+            delta,
+            src.len(),
+            self.config.files.loop_navigation,
+            |i| self.page_dims.get(&i).copied(),
+        );
+        if next != self.current_index {
+            self.navigate_to(next, align);
+        }
+    }
+
+    pub fn apply_viewport_action(&mut self, action: ViewportAction) {
+        match action {
+            ViewportAction::None => {}
+            ViewportAction::Redraw => self.invalidate(),
+            ViewportAction::NavigatePage { delta, align } => self.navigate_delta(delta, align),
+            ViewportAction::JumpToPage { index, align } => self.navigate_to(index, align),
+            ViewportAction::ToggleFullscreen => post_app_msg(self.hwnd, WM_APP_TOGGLE_FULLSCREEN),
+            ViewportAction::CloseWindow => unsafe { PostQuitMessage(0) },
+        }
+    }
+}
+
+pub(super) fn post_app_msg(hwnd: HWND, msg: u32) {
+    // SAFETY: Posting asynchronous custom app message avoids synchronous re-entrancy.
+    let _ok = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0)) };
+}
+
+pub(super) fn post_sys_cmd(hwnd: HWND, cmd: u32) {
+    // SAFETY: Posting `WM_SYSCOMMAND` lets Windows run native minimize/maximize/restore cleanly.
+    let _ok = unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0)) };
+}
+
+fn make_decode_wake_cb(hwnd: HWND) -> Arc<dyn Fn() + Send + Sync> {
+    let hwnd_raw = hwnd.0 as usize;
+    Arc::new(move || {
+        let h = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let _ok = unsafe { PostMessageW(Some(h), WM_APP_DECODE_READY, WPARAM(0), LPARAM(0)) };
+    })
+}
+
+fn apply_default_zoom_preset(vp: &mut ViewportController, cfg: &AppConfig, now_ms: u64) {
+    let preset = match cfg.view.default_zoom {
+        DefaultZoomPreset::RememberLast => cfg.view.last_zoom_preset,
+        other => other,
+    };
+    let mode = match preset {
+        DefaultZoomPreset::FitWidth => ZoomMode::FitWidth,
+        DefaultZoomPreset::FitHeight => ZoomMode::FitHeight,
+        DefaultZoomPreset::Original100 => ZoomMode::Original100,
+        DefaultZoomPreset::FitWindow | DefaultZoomPreset::RememberLast => ZoomMode::FitWindow,
+    };
+    vp.set_zoom_mode(mode, now_ms);
+}
+
+fn default_view_mode_from_cfg(cfg: &AppConfig) -> ViewMode {
+    let cover_alone = cfg.view.double_page_cover_alone;
+    match cfg.view.default_view_mode {
+        DefaultViewPreset::Single => ViewMode::Single,
+        DefaultViewPreset::DoubleRtl => ViewMode::DoubleRtl { cover_alone },
+        DefaultViewPreset::DoubleLtr => ViewMode::DoubleLtr { cover_alone },
+        DefaultViewPreset::Strip => ViewMode::Strip,
+    }
+}

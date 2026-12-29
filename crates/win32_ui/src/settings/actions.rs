@@ -1,0 +1,140 @@
+//! Click handlers and `AppConfig` mutations for the `F5` Settings window.
+
+use swiftview_core::config::AppConfig;
+use windows::Win32::Foundation::HWND;
+
+use super::SettingsAction;
+use super::layout::ControlId;
+use crate::menu::{
+    export_config_backup, open_dir_in_explorer, open_windows_default_apps, pick_folder,
+};
+
+pub(super) fn apply_control_click(
+    id: ControlId,
+    hwnd: HWND,
+    active_tab: &mut usize,
+    status_hint: &mut String,
+    cfg: &mut AppConfig,
+) -> SettingsAction {
+    match id {
+        ControlId::Tab(idx) => {
+            *active_tab = idx;
+            return SettingsAction::None;
+        }
+        ControlId::ConfirmClose => return SettingsAction::CloseRequested,
+        ControlId::ResetDefaults => {
+            let recents = std::mem::take(&mut cfg.files.recent_files);
+            let bookmarks = std::mem::take(&mut cfg.view.bookmarks);
+            *cfg = AppConfig::default();
+            cfg.files.recent_files = recents;
+            cfg.view.bookmarks = bookmarks;
+            *status_hint = "已恢復預設值（保留書籤與最近紀錄）".to_owned();
+            return SettingsAction::ConfigChanged;
+        }
+        ControlId::OpenWindowsDefaultApps => {
+            open_windows_default_apps(hwnd);
+            *status_hint = "已開啟 Windows 預設應用程式設定".to_owned();
+            return SettingsAction::None;
+        }
+        ControlId::OpenConfigDir => {
+            if let Ok(dir) = AppConfig::app_data_dir() {
+                let _mk = std::fs::create_dir_all(&dir);
+                open_dir_in_explorer(&dir);
+            }
+            return SettingsAction::None;
+        }
+        ControlId::ExportConfigBackup => {
+            match export_config_backup(cfg) {
+                Ok(p) => *status_hint = format!("已匯出備份至 {}", p.display()),
+                Err(e) => *status_hint = format!("備份失敗：{e}"),
+            }
+            return SettingsAction::None;
+        }
+        other => apply_setting_mutation(other, hwnd, cfg),
+    }
+    cfg.sanitize();
+    *status_hint = "設定已即時套用（自動防抖寫入磁碟）".to_owned();
+    SettingsAction::ConfigChanged
+}
+
+fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
+    match id {
+        ControlId::ToggleEscExit => cfg.general.esc_to_exit = !cfg.general.esc_to_exit,
+        ControlId::ToggleConfirmDelete => cfg.general.confirm_delete = !cfg.general.confirm_delete,
+        ControlId::ToggleAlwaysOnTop => cfg.general.always_on_top = !cfg.general.always_on_top,
+        ControlId::ToggleReopenLast => {
+            cfg.general.reopen_last_on_start = !cfg.general.reopen_last_on_start
+        }
+        ControlId::ToggleLoopNav => cfg.files.loop_navigation = !cfg.files.loop_navigation,
+        ControlId::ToggleArchives => cfg.files.enable_archives = !cfg.files.enable_archives,
+        ControlId::SortBy(s) => cfg.general.sort_order = s,
+        ControlId::TogglePinTop => cfg.view.pin_top_bar = !cfg.view.pin_top_bar,
+        ControlId::TogglePinBottom => cfg.view.pin_bottom_bar = !cfg.view.pin_bottom_bar,
+        ControlId::ToggleTitleDetails => cfg.view.show_title_details = !cfg.view.show_title_details,
+        ControlId::ToggleCheckerboard => {
+            cfg.view.show_alpha_checkerboard = !cfg.view.show_alpha_checkerboard
+        }
+        ControlId::ToggleShowToast => cfg.view.show_toast = !cfg.view.show_toast,
+        ControlId::PillSize(s) => cfg.view.pill_scale = s,
+        ControlId::CanvasBg(rgb) => cfg.view.canvas_bg_rgb = rgb,
+        ControlId::DefaultZoom(z) => cfg.view.default_zoom = z,
+        ControlId::DefaultView(v) => cfg.view.default_view_mode = v,
+        ControlId::ToggleCoverAlone => {
+            cfg.view.double_page_cover_alone = !cfg.view.double_page_cover_alone
+        }
+        ControlId::ToggleDetectWide => {
+            cfg.view.double_page_detect_wide = !cfg.view.double_page_detect_wide
+        }
+        ControlId::StripGap(px) => cfg.view.strip_gap_px = px,
+        other => apply_perf_mouse_misc_mutation(other, hwnd, cfg),
+    }
+}
+
+fn apply_perf_mouse_misc_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
+    match id {
+        ControlId::ToggleIcc => cfg.performance.enable_icc = !cfg.performance.enable_icc,
+        ControlId::ToggleHdr => cfg.performance.enable_hdr = !cfg.performance.enable_hdr,
+        ControlId::ToggleHqScale => {
+            cfg.performance.high_quality_scaling = !cfg.performance.high_quality_scaling
+        }
+        ControlId::ToggleAutoRotate => {
+            cfg.performance.auto_rotate_exif = !cfg.performance.auto_rotate_exif
+        }
+        ControlId::ToggleReleaseGpuMinimize => {
+            cfg.performance.release_gpu_on_minimize = !cfg.performance.release_gpu_on_minimize
+        }
+        ControlId::CacheBudget(mb) => cfg.performance.cache_budget_mb = mb,
+        ControlId::PreloadCount(b, a) => {
+            cfg.performance.preload_before = b;
+            cfg.performance.preload_after = a;
+        }
+        ControlId::ToggleArrowPanOnly => {
+            cfg.general.arrow_keys_pan_only = !cfg.general.arrow_keys_pan_only
+        }
+        ControlId::ToggleSkipSaveRecent => {
+            cfg.general.skip_save_recent = !cfg.general.skip_save_recent
+        }
+        ControlId::DoubleClick(v) => cfg.mouse.double_click_action = v,
+        ControlId::ToggleClickEdgesTurn => {
+            cfg.mouse.click_edges_to_turn = !cfg.mouse.click_edges_to_turn
+        }
+        ControlId::MiddleClick(v) => cfg.mouse.middle_click_action = v,
+        ControlId::WheelMode(v) => cfg.mouse.wheel_behavior = v,
+        ControlId::EdgeDebounce(v) => cfg.mouse.edge_turn_debounce = v,
+        ControlId::ScrollStep(px) => cfg.mouse.wheel_scroll_step_px = px,
+        ControlId::ToggleInvertWheel => cfg.mouse.invert_wheel_turn = !cfg.mouse.invert_wheel_turn,
+        ControlId::SlideshowMs(ms) => cfg.files.slideshow_interval_ms = ms,
+        ControlId::AddCopyFolder => {
+            if let Some(folder) = pick_folder(hwnd) {
+                let s = folder.to_string_lossy().into_owned();
+                if !cfg.files.copy_to_folders.contains(&s) {
+                    cfg.files.copy_to_folders.push(s);
+                }
+            }
+        }
+        ControlId::ClearCopyFolders => cfg.files.copy_to_folders.clear(),
+        ControlId::ClearRecents => cfg.files.recent_files.clear(),
+        ControlId::ClearBookmarks => cfg.view.bookmarks.clear(),
+        _ => {}
+    }
+}

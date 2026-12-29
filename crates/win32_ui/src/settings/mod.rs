@@ -1,9 +1,9 @@
 //! On-demand Owned Dark Direct2D 10-tab Preferences Window (`F5`) styled after BandiView.
-//!
-//! Created lazily only when the user presses `F5`, shares `GraphicsContext` and `&mut AppConfig`
-//! directly on the main UI thread (zero IPC), supports smooth mouse-wheel scrolling and window
-//! resizing down to `820×580dip`, and destroys its `WindowSwapTarget` (`SetTarget(None)` +
-//! `flush_deferred_releases`) immediately on close without calling global WorkingSet Trim.
+
+mod actions;
+pub mod layout;
+mod tabs;
+mod tabs_extra;
 
 use std::sync::Once;
 
@@ -25,16 +25,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
+use self::actions::apply_control_click;
+use self::layout::{
+    CONTENT_PAD_LEFT_DIP, ControlBox, ControlKind, DEFAULT_SETTINGS_H_DIP, DEFAULT_SETTINGS_W_DIP,
+    FOOTER_H_DIP, LabelStyle, MIN_SETTINGS_H_DIP, MIN_SETTINGS_W_DIP, SCROLLBAR_W_DIP,
+    SIDEBAR_W_DIP, SettingsPageLayout, TAB_SPECS, TextBox, build_settings_layout,
+};
 use crate::graphics::{GraphicsContext, WindowSwapTarget};
 use crate::icons::draw_icon;
-use crate::menu::{
-    export_config_backup, open_dir_in_explorer, open_windows_default_apps, pick_folder,
-};
-use crate::settings_tabs::{
-    CONTENT_PAD_LEFT_DIP, ControlBox, ControlId, ControlKind, DEFAULT_SETTINGS_H_DIP,
-    DEFAULT_SETTINGS_W_DIP, FOOTER_H_DIP, LabelStyle, MIN_SETTINGS_H_DIP, MIN_SETTINGS_W_DIP,
-    SCROLLBAR_W_DIP, SIDEBAR_W_DIP, SettingsPageLayout, TAB_SPECS, TextBox, build_settings_layout,
-};
 use crate::widgets::{
     COLOR_ACCENT, COLOR_CARD_BG, COLOR_CONTROL_BG, COLOR_DIVIDER, COLOR_PANEL_BG, COLOR_SIDEBAR_BG,
     COLOR_TEXT, COLOR_TEXT_HOVER, COLOR_TEXT_MUTED, RectF, UiPainter, UiTextFormats, rgba_u8,
@@ -279,8 +277,6 @@ fn draw_window_frame(
     layout: &SettingsPageLayout,
 ) {
     let footer_y = (ctx.h_dip - FOOTER_H_DIP).max(200.0);
-
-    // Clipped scrollable content region (never bleeds over sidebar or footer).
     let clip_d2d = layout.content_viewport.to_d2d();
     // SAFETY: Balanced PushAxisAlignedClip / PopAxisAlignedClip on active D2D DeviceContext.
     unsafe {
@@ -292,7 +288,6 @@ fn draw_window_frame(
 
     draw_scrollbar(p, layout, ctx.scroll_y);
 
-    // Left sidebar + bottom footer chrome
     p.fill_rect(
         RectF::new(0.0, 0.0, SIDEBAR_W_DIP, footer_y),
         COLOR_SIDEBAR_BG,
@@ -511,136 +506,6 @@ fn draw_segment(
         COLOR_TEXT
     };
     p.draw_text(label, rect, &fmts.small_center, fg);
-}
-
-fn apply_control_click(
-    id: ControlId,
-    hwnd: HWND,
-    active_tab: &mut usize,
-    status_hint: &mut String,
-    cfg: &mut AppConfig,
-) -> SettingsAction {
-    match id {
-        ControlId::Tab(idx) => {
-            *active_tab = idx;
-            return SettingsAction::None;
-        }
-        ControlId::ConfirmClose => return SettingsAction::CloseRequested,
-        ControlId::ResetDefaults => {
-            let recents = std::mem::take(&mut cfg.files.recent_files);
-            let bookmarks = std::mem::take(&mut cfg.view.bookmarks);
-            *cfg = AppConfig::default();
-            cfg.files.recent_files = recents;
-            cfg.view.bookmarks = bookmarks;
-            *status_hint = "已恢復預設值（保留書籤與最近紀錄）".to_owned();
-            return SettingsAction::ConfigChanged;
-        }
-        ControlId::OpenWindowsDefaultApps => {
-            open_windows_default_apps(hwnd);
-            *status_hint = "已開啟 Windows 預設應用程式設定".to_owned();
-            return SettingsAction::None;
-        }
-        ControlId::OpenConfigDir => {
-            if let Ok(dir) = AppConfig::app_data_dir() {
-                let _mk = std::fs::create_dir_all(&dir);
-                open_dir_in_explorer(&dir);
-            }
-            return SettingsAction::None;
-        }
-        ControlId::ExportConfigBackup => {
-            match export_config_backup(cfg) {
-                Ok(p) => *status_hint = format!("已匯出備份至 {}", p.display()),
-                Err(e) => *status_hint = format!("備份失敗：{e}"),
-            }
-            return SettingsAction::None;
-        }
-        other => apply_setting_mutation(other, hwnd, cfg),
-    }
-    cfg.sanitize();
-    *status_hint = "設定已即時套用（自動防抖寫入磁碟）".to_owned();
-    SettingsAction::ConfigChanged
-}
-
-fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
-    match id {
-        ControlId::ToggleEscExit => cfg.general.esc_to_exit = !cfg.general.esc_to_exit,
-        ControlId::ToggleConfirmDelete => cfg.general.confirm_delete = !cfg.general.confirm_delete,
-        ControlId::ToggleAlwaysOnTop => cfg.general.always_on_top = !cfg.general.always_on_top,
-        ControlId::ToggleReopenLast => {
-            cfg.general.reopen_last_on_start = !cfg.general.reopen_last_on_start
-        }
-        ControlId::ToggleLoopNav => cfg.files.loop_navigation = !cfg.files.loop_navigation,
-        ControlId::ToggleArchives => cfg.files.enable_archives = !cfg.files.enable_archives,
-        ControlId::SortBy(s) => cfg.general.sort_order = s,
-        ControlId::TogglePinTop => cfg.view.pin_top_bar = !cfg.view.pin_top_bar,
-        ControlId::TogglePinBottom => cfg.view.pin_bottom_bar = !cfg.view.pin_bottom_bar,
-        ControlId::ToggleTitleDetails => cfg.view.show_title_details = !cfg.view.show_title_details,
-        ControlId::ToggleCheckerboard => {
-            cfg.view.show_alpha_checkerboard = !cfg.view.show_alpha_checkerboard
-        }
-        ControlId::ToggleShowToast => cfg.view.show_toast = !cfg.view.show_toast,
-        ControlId::PillSize(s) => cfg.view.pill_scale = s,
-        ControlId::CanvasBg(rgb) => cfg.view.canvas_bg_rgb = rgb,
-        ControlId::DefaultZoom(z) => cfg.view.default_zoom = z,
-        ControlId::DefaultView(v) => cfg.view.default_view_mode = v,
-        ControlId::ToggleCoverAlone => {
-            cfg.view.double_page_cover_alone = !cfg.view.double_page_cover_alone
-        }
-        ControlId::ToggleDetectWide => {
-            cfg.view.double_page_detect_wide = !cfg.view.double_page_detect_wide
-        }
-        ControlId::StripGap(px) => cfg.view.strip_gap_px = px,
-        other => apply_perf_mouse_misc_mutation(other, hwnd, cfg),
-    }
-}
-
-fn apply_perf_mouse_misc_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
-    match id {
-        ControlId::ToggleIcc => cfg.performance.enable_icc = !cfg.performance.enable_icc,
-        ControlId::ToggleHdr => cfg.performance.enable_hdr = !cfg.performance.enable_hdr,
-        ControlId::ToggleHqScale => {
-            cfg.performance.high_quality_scaling = !cfg.performance.high_quality_scaling
-        }
-        ControlId::ToggleAutoRotate => {
-            cfg.performance.auto_rotate_exif = !cfg.performance.auto_rotate_exif
-        }
-        ControlId::ToggleReleaseGpuMinimize => {
-            cfg.performance.release_gpu_on_minimize = !cfg.performance.release_gpu_on_minimize
-        }
-        ControlId::CacheBudget(mb) => cfg.performance.cache_budget_mb = mb,
-        ControlId::PreloadCount(b, a) => {
-            cfg.performance.preload_before = b;
-            cfg.performance.preload_after = a;
-        }
-        ControlId::ToggleArrowPanOnly => {
-            cfg.general.arrow_keys_pan_only = !cfg.general.arrow_keys_pan_only
-        }
-        ControlId::ToggleSkipSaveRecent => {
-            cfg.general.skip_save_recent = !cfg.general.skip_save_recent
-        }
-        ControlId::DoubleClick(v) => cfg.mouse.double_click_action = v,
-        ControlId::ToggleClickEdgesTurn => {
-            cfg.mouse.click_edges_to_turn = !cfg.mouse.click_edges_to_turn
-        }
-        ControlId::MiddleClick(v) => cfg.mouse.middle_click_action = v,
-        ControlId::WheelMode(v) => cfg.mouse.wheel_behavior = v,
-        ControlId::EdgeDebounce(v) => cfg.mouse.edge_turn_debounce = v,
-        ControlId::ScrollStep(px) => cfg.mouse.wheel_scroll_step_px = px,
-        ControlId::ToggleInvertWheel => cfg.mouse.invert_wheel_turn = !cfg.mouse.invert_wheel_turn,
-        ControlId::SlideshowMs(ms) => cfg.files.slideshow_interval_ms = ms,
-        ControlId::AddCopyFolder => {
-            if let Some(folder) = pick_folder(hwnd) {
-                let s = folder.to_string_lossy().into_owned();
-                if !cfg.files.copy_to_folders.contains(&s) {
-                    cfg.files.copy_to_folders.push(s);
-                }
-            }
-        }
-        ControlId::ClearCopyFolders => cfg.files.copy_to_folders.clear(),
-        ControlId::ClearRecents => cfg.files.recent_files.clear(),
-        ControlId::ClearBookmarks => cfg.view.bookmarks.clear(),
-        _ => {}
-    }
 }
 
 fn register_class_once() {

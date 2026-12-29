@@ -1,13 +1,15 @@
+pub mod app;
 pub mod context_menu;
 pub mod graphics;
 pub mod icons;
+pub mod input;
 pub mod menu;
 pub mod overlay;
 pub mod renderer;
-pub mod settings_tabs;
-pub mod settings_win;
+pub mod self_verify;
+pub mod settings;
 pub mod widgets;
 pub mod window;
-pub mod window_state;
 
-pub use window::{run_app, run_self_verify};
+pub use self_verify::run_self_verify;
+pub use window::run_app;
