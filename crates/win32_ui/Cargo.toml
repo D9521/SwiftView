@@ -8,8 +8,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-crossbeam-channel.workspace = true
 swiftview-core = { path = "../core" }
+windows-numerics.workspace = true
 
 [dependencies.windows]
 workspace = true

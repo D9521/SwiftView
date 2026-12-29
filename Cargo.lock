@@ -913,9 +913,9 @@ dependencies = [
 name = "swiftview-win32-ui"
 version = "0.1.0"
 dependencies = [
- "crossbeam-channel",
  "swiftview-core",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]
