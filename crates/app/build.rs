@@ -24,11 +24,7 @@ fn main() {
         return;
     }
 
-    let rc_text = format!(
-        "1 ICON \"{}\"\n1 24 \"{}\"\n",
-        ico_path.display().to_string().replace('\\', "\\\\"),
-        manifest_path.display().to_string().replace('\\', "\\\\"),
-    );
+    let rc_text = build_rc_script(&ico_path, &manifest_path);
     if fs::write(&rc_path, rc_text).is_err() {
         return;
     }
@@ -46,6 +42,47 @@ fn main() {
     if status.is_ok_and(|s| s.success()) && res_path.exists() {
         println!("cargo:rustc-link-arg-bin=swiftview={}", res_path.display());
     }
+}
+
+fn build_rc_script(ico_path: &Path, manifest_path: &Path) -> String {
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.0".to_owned());
+    let mut parts = ver
+        .split('.')
+        .map(|s| s.parse::<u16>().unwrap_or(0))
+        .chain(std::iter::repeat(0));
+    let (v1, v2, v3) = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    format!(
+        "1 ICON \"{}\"\n\
+         1 24 \"{}\"\n\
+         1 VERSIONINFO\n\
+         FILEVERSION {v1},{v2},{v3},0\n\
+         PRODUCTVERSION {v1},{v2},{v3},0\n\
+         FILEOS 0x40004\n\
+         FILETYPE 0x1\n\
+         BEGIN\n\
+           BLOCK \"StringFileInfo\"\n\
+           BEGIN\n\
+             BLOCK \"040904B0\"\n\
+             BEGIN\n\
+               VALUE \"FileDescription\", \"SwiftView - Native Windows Image & Manga Viewer\"\n\
+               VALUE \"FileVersion\", \"{ver}.0\"\n\
+               VALUE \"ProductName\", \"SwiftView\"\n\
+               VALUE \"ProductVersion\", \"{ver}\"\n\
+               VALUE \"OriginalFilename\", \"swiftview.exe\"\n\
+             END\n\
+           END\n\
+           BLOCK \"VarFileInfo\"\n\
+           BEGIN\n\
+             VALUE \"Translation\", 0x0409, 1200\n\
+           END\n\
+         END\n",
+        ico_path.display().to_string().replace('\\', "\\\\"),
+        manifest_path.display().to_string().replace('\\', "\\\\"),
+    )
 }
 
 const DPI_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
