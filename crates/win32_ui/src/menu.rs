@@ -3,9 +3,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use swiftview_core::config::AppConfig;
 use swiftview_core::decoder::{DecodedFrame, PixelFormat};
@@ -188,15 +186,67 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens Windows Explorer selecting `path` cleanly even when `path` contains spaces or CJK.
+/// Opens Windows Explorer selecting `path` cleanly via `ShellExecuteW` (zero child process handle).
 pub fn reveal_in_explorer(path: &Path) {
     let arg = format!("/select,\"{}\"", path.display());
-    let _child = Command::new("explorer.exe").raw_arg(arg).spawn();
+    let wide_arg: Vec<u16> = arg.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Standard Win32 `ShellExecuteW` launching Explorer with `/select` argument.
+    let _h = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(wide_arg.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
 }
 
-/// Opens a folder in Windows Explorer.
+/// Opens a folder in Windows Explorer via `ShellExecuteW` (no child process handle leak).
 pub fn open_dir_in_explorer(dir: &Path) {
-    let _child = Command::new("explorer.exe").arg(dir).spawn();
+    let wide = to_wide_null(dir.as_os_str());
+    // SAFETY: Standard Win32 `ShellExecuteW` open verb on a directory path.
+    let _h = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
+/// Opens Windows Settings -> Default Apps so the user can bind image extensions safely via OS UI.
+pub fn open_windows_default_apps(hwnd: HWND) {
+    // SAFETY: Standard Win32 `ShellExecuteW` launching Windows Settings URI.
+    let _h = unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
+/// Exports a timestamped backup copy of `AppConfig` under `%LOCALAPPDATA%\SwiftView\backups\`.
+pub fn export_config_backup(cfg: &AppConfig) -> Result<PathBuf, String> {
+    let dir = AppConfig::app_data_dir()
+        .map_err(|e| e.to_string())?
+        .join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let target = dir.join(format!("swiftview_config_{ts}.toml"));
+    cfg.save_to(&target).map_err(|e| e.to_string())?;
+    Ok(target)
 }
 
 /// Launches the Windows default application / editor for `path`.

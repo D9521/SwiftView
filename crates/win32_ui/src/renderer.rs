@@ -248,29 +248,41 @@ fn build_center_transform(cx: f32, cy: f32, rotation: Rotation, flip: FlipState)
     }
 }
 
-/// Bounded GPU texture cache keyed by `(source_id, page_index, frame_index)`.
+/// Bounded GPU texture cache keyed by `(source_id, page_index, frame_index)` enforcing
+/// BOTH an entry-count cap AND a hard VRAM byte ceiling so gigapixel images never blow VRAM.
 pub struct GpuTextureCache {
     max_entries: usize,
+    max_bytes: usize,
+    current_bytes: usize,
     tick: u64,
     items: HashMap<(u64, usize, usize), (TiledGpuImage, u64)>,
 }
 
 impl GpuTextureCache {
     #[must_use]
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             max_entries: max_entries.max(4),
+            max_bytes: max_bytes.max(64 * 1024 * 1024),
+            current_bytes: 0,
             tick: 0,
             items: HashMap::new(),
         }
     }
 
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes.max(64 * 1024 * 1024);
+        self.evict_to_limits(None);
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
+        self.current_bytes = 0;
     }
 
     pub fn remove_source(&mut self, source_id: u64) {
         self.items.retain(|&(sid, _, _), _| sid != source_id);
+        self.current_bytes = self.items.values().map(|(img, _)| img.gpu_bytes).sum();
     }
 
     pub fn get_or_upload(
@@ -285,8 +297,9 @@ impl GpuTextureCache {
 
         if !self.items.contains_key(&key) {
             let uploaded = TiledGpuImage::upload(dc, frame, max_tile_edge)?;
-            self.evict_if_full(key);
+            self.current_bytes = self.current_bytes.saturating_add(uploaded.gpu_bytes);
             self.items.insert(key, (uploaded, now_tick));
+            self.evict_to_limits(Some(key));
         } else if let Some((_, ts)) = self.items.get_mut(&key) {
             *ts = now_tick;
         }
@@ -298,18 +311,20 @@ impl GpuTextureCache {
         }
     }
 
-    fn evict_if_full(&mut self, keep_key: (u64, usize, usize)) {
-        while self.items.len() >= self.max_entries {
+    fn evict_to_limits(&mut self, keep_key: Option<(u64, usize, usize)>) {
+        while self.items.len() > self.max_entries || self.current_bytes > self.max_bytes {
             let victim = self
                 .items
                 .iter()
-                .filter(|&(&k, _)| k != keep_key)
+                .filter(|&(&k, _)| Some(k) != keep_key)
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(&k, _)| k);
             let Some(k) = victim else {
                 break;
             };
-            self.items.remove(&k);
+            if let Some((img, _)) = self.items.remove(&k) {
+                self.current_bytes = self.current_bytes.saturating_sub(img.gpu_bytes);
+            }
         }
     }
 }

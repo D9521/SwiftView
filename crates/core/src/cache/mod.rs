@@ -150,6 +150,22 @@ impl PageCache {
         self.current_bytes = 0;
     }
 
+    /// Releases all non-pinned preloaded pages (e.g. when the window is minimized)
+    /// while keeping active pinned page(s) ready for instant restore.
+    pub fn trim_keep_pinned(&mut self, pinned: &[(u64, usize)]) {
+        let victims: Vec<(u64, usize)> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| !pinned.contains(k))
+            .collect();
+        for key in victims {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.current_bytes = self.current_bytes.saturating_sub(removed.total_bytes());
+            }
+        }
+    }
+
     fn evict_to_budget(&mut self, pinned: &[(u64, usize)]) {
         while self.current_bytes > self.budget_bytes {
             let victim = self

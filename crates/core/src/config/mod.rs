@@ -133,6 +133,8 @@ pub struct GeneralConfig {
     pub always_on_top: bool,
     pub reopen_last_on_start: bool,
     pub sort_order: SortOrder,
+    pub skip_save_recent: bool,
+    pub arrow_keys_pan_only: bool,
 }
 
 impl Default for GeneralConfig {
@@ -143,6 +145,8 @@ impl Default for GeneralConfig {
             always_on_top: false,
             reopen_last_on_start: false,
             sort_order: SortOrder::NaturalName,
+            skip_save_recent: false,
+            arrow_keys_pan_only: false,
         }
     }
 }
@@ -156,6 +160,7 @@ pub struct MouseConfig {
     pub edge_turn_debounce: EdgeTurnDebounce,
     pub wheel_scroll_step_px: u32,
     pub invert_wheel_turn: bool,
+    pub click_edges_to_turn: bool,
 }
 
 impl Default for MouseConfig {
@@ -167,6 +172,7 @@ impl Default for MouseConfig {
             edge_turn_debounce: EdgeTurnDebounce::Fast60ms,
             wheel_scroll_step_px: 120,
             invert_wheel_turn: false,
+            click_edges_to_turn: false,
         }
     }
 }
@@ -185,6 +191,8 @@ pub struct ViewConfig {
     pub pill_scale: PillScale,
     pub show_title_details: bool,
     pub show_alpha_checkerboard: bool,
+    pub show_toast: bool,
+    pub strip_gap_px: u32,
     pub canvas_bg_rgb: [u8; 3],
     pub bookmarks: Vec<String>,
 }
@@ -203,6 +211,8 @@ impl Default for ViewConfig {
             pill_scale: PillScale::Standard,
             show_title_details: true,
             show_alpha_checkerboard: false,
+            show_toast: true,
+            strip_gap_px: 8,
             canvas_bg_rgb: [0x1E, 0x1E, 0x1E],
             bookmarks: Vec::new(),
         }
@@ -216,6 +226,7 @@ pub struct PerformanceConfig {
     pub enable_hdr: bool,
     pub high_quality_scaling: bool,
     pub auto_rotate_exif: bool,
+    pub release_gpu_on_minimize: bool,
     pub cache_budget_mb: u32,
     pub preload_before: usize,
     pub preload_after: usize,
@@ -228,6 +239,7 @@ impl Default for PerformanceConfig {
             enable_hdr: false,
             high_quality_scaling: true,
             auto_rotate_exif: true,
+            release_gpu_on_minimize: true,
             cache_budget_mb: DEFAULT_CACHE_BUDGET_MB,
             preload_before: 2,
             preload_after: 3,
@@ -271,6 +283,7 @@ impl AppConfig {
     /// Clamps numeric fields to safe invariants after deserialization or UI edits.
     pub fn sanitize(&mut self) {
         self.mouse.wheel_scroll_step_px = self.mouse.wheel_scroll_step_px.clamp(20, 600);
+        self.view.strip_gap_px = self.view.strip_gap_px.clamp(0, 64);
         self.performance.cache_budget_mb = self
             .performance
             .cache_budget_mb
@@ -341,12 +354,16 @@ impl AppConfig {
         Self::load_from(&path).unwrap_or_default()
     }
 
-    /// Atomically persists configuration via a sibling temporary file + replace.
-    pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+    /// Serializes a sanitized snapshot into deterministic pretty TOML for in-memory dirty-checking.
+    pub fn serialize_pretty(&self) -> Result<String, ConfigError> {
         let mut clean = self.clone();
         clean.sanitize();
-        let serialized = toml::to_string_pretty(&clean)?;
+        Ok(toml::to_string_pretty(&clean)?)
+    }
 
+    /// Atomically persists pre-serialized TOML via a sibling temporary file + replace,
+    /// skipping disk writes if on-disk content is already identical.
+    pub fn save_serialized_to(serialized: &str, path: &Path) -> Result<(), ConfigError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -372,6 +389,12 @@ impl AppConfig {
             return Err(ConfigError::Io(err));
         }
         Ok(())
+    }
+
+    /// Atomically persists configuration via a sibling temporary file + replace.
+    pub fn save_to(&self, path: &Path) -> Result<(), ConfigError> {
+        let serialized = self.serialize_pretty()?;
+        Self::save_serialized_to(&serialized, path)
     }
 
     pub fn save_default(&self) -> Result<(), ConfigError> {

@@ -26,6 +26,8 @@ pub enum IconKind {
     Explorer,
     SettingsGear,
     Palette,
+    FileAssoc,
+    ImageFolder,
     Sliders,
     Keyboard,
     Mouse,
@@ -98,7 +100,9 @@ pub fn draw_icon(p: &UiPainter<'_>, rect: RectF, kind: IconKind, size: f32, colo
         | IconKind::Rename
         | IconKind::Explorer
         | IconKind::SettingsGear
-        | IconKind::Palette => draw_tools_group(p, pen, kind),
+        | IconKind::Palette
+        | IconKind::FileAssoc
+        | IconKind::ImageFolder => draw_tools_group(p, pen, kind),
         IconKind::Sliders
         | IconKind::Keyboard
         | IconKind::Mouse
@@ -251,20 +255,60 @@ fn draw_tools_group(p: &UiPainter<'_>, g: IconPen, kind: IconKind) {
             g.rrect(p, -0.8, -0.6, 1.6, 1.2, 2.0);
             g.line(p, -0.8, -0.2, 0.8, -0.2);
         }
-        IconKind::SettingsGear => {
-            p.stroke_circle(g.cx, g.cy, 0.56 * g.r, g.sw, g.c);
-            p.stroke_circle(g.cx, g.cy, 0.22 * g.r, g.sw, g.c);
-            for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
-                g.line(p, dx * 0.62, dy * 0.62, dx * 0.92, dy * 0.92);
-            }
-        }
+        IconKind::SettingsGear => draw_gear_icon(p, g),
         IconKind::Palette => {
-            p.stroke_circle(g.cx, g.cy, 0.75 * g.r, g.sw, g.c);
+            p.stroke_circle(g.cx, g.cy, 0.76 * g.r, g.sw, g.c);
             p.fill_circle(g.cx - 0.28 * g.r, g.cy - 0.22 * g.r, 1.5, g.c);
             p.fill_circle(g.cx + 0.24 * g.r, g.cy - 0.24 * g.r, 1.5, g.c);
             p.fill_circle(g.cx - 0.22 * g.r, g.cy + 0.26 * g.r, 1.5, g.c);
         }
+        IconKind::FileAssoc => {
+            g.rrect(p, -0.66, -0.84, 1.32, 1.68, 1.8);
+            g.line(p, 0.14, -0.84, 0.66, -0.32);
+            g.line(p, 0.14, -0.84, 0.14, -0.32);
+            g.line(p, 0.14, -0.32, 0.66, -0.32);
+            g.line(p, -0.34, 0.12, 0.34, 0.12);
+            g.line(p, -0.34, 0.44, 0.22, 0.44);
+        }
+        IconKind::ImageFolder => {
+            g.rrect(p, -0.88, -0.66, 1.76, 1.32, 2.0);
+            p.fill_circle(
+                g.cx - 0.38 * g.r,
+                g.cy - 0.22 * g.r,
+                (0.16 * g.r).max(1.3),
+                g.c,
+            );
+            g.line(p, -0.64, 0.44, -0.14, -0.06);
+            g.line(p, -0.14, -0.06, 0.22, 0.28);
+            g.line(p, 0.10, 0.16, 0.44, -0.16);
+            g.line(p, 0.44, -0.16, 0.68, 0.44);
+        }
         _ => {}
+    }
+}
+
+/// Draws a classic 8-tooth mechanical settings gear (ring + center axle + 8 evenly-spaced teeth).
+fn draw_gear_icon(p: &UiPainter<'_>, g: IconPen) {
+    let outer_r = 0.60 * g.r;
+    let inner_r = 0.26 * g.r;
+    let tooth_start = 0.64 * g.r;
+    let tooth_end = 0.94 * g.r;
+    let tooth_w = (g.sw * 1.65).clamp(2.2, 3.4);
+
+    p.stroke_circle(g.cx, g.cy, outer_r, g.sw * 1.1, g.c);
+    p.stroke_circle(g.cx, g.cy, inner_r, g.sw, g.c);
+
+    for step in 0..8u32 {
+        let angle = (step as f32) * std::f32::consts::FRAC_PI_4;
+        let (sin_a, cos_a) = angle.sin_cos();
+        p.draw_line(
+            g.cx + cos_a * tooth_start,
+            g.cy + sin_a * tooth_start,
+            g.cx + cos_a * tooth_end,
+            g.cy + sin_a * tooth_end,
+            tooth_w,
+            g.c,
+        );
     }
 }
 

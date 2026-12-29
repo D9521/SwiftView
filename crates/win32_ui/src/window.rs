@@ -28,9 +28,9 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F5,
-    VK_INSERT, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_F5, VK_INSERT, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -38,11 +38,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
     IsZoomed, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
+    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
+    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
@@ -450,10 +450,11 @@ fn init_controller_for_hwnd(hwnd: HWND) -> WinResult<()> {
 
 fn cleanup_app_state() {
     APP_STATE.with(|slot| {
-        if let Some(mut ctrl) = slot.borrow_mut().take()
-            && let Some(win) = ctrl.settings_win.take()
-        {
-            win.close_and_destroy(&ctrl.gfx);
+        if let Some(mut ctrl) = slot.borrow_mut().take() {
+            ctrl.flush_config_if_dirty();
+            if let Some(win) = ctrl.settings_win.take() {
+                win.close_and_destroy(&ctrl.gfx);
+            }
         }
     });
 }
@@ -504,29 +505,20 @@ unsafe fn forward_settings_msg(
             }
             Some(LRESULT(0))
         }
-        WM_SIZE => {
-            let w = (lparam.0 & 0xFFFF) as u32;
-            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
             with_app(|app| {
-                if let Some(win) = &mut app.settings_win {
-                    win.on_resize(&app.gfx, w, h, dpi);
-                    win.paint(&app.config, &app.fmts);
+                if let Some(win) = &mut app.settings_win
+                    && win.on_wheel(delta)
+                {
+                    win.request_repaint();
                 }
             });
             Some(LRESULT(0))
         }
+        WM_SIZE => resize_settings_window(hwnd, lparam),
         WM_CLOSE | WM_KEYDOWN if msg == WM_CLOSE || wparam.0 == VK_ESCAPE.0 as usize => {
-            let close_h = with_app(|app| {
-                app.settings_win
-                    .take()
-                    .map(|win| win.release_target_for_close(&app.gfx))
-            })
-            .flatten();
-            if let Some(h) = close_h {
-                let _ok = unsafe { DestroyWindow(h) };
-            }
-            Some(LRESULT(0))
+            close_settings_window_now()
         }
         WM_DESTROY => {
             with_app(|app| app.settings_win = None);
@@ -534,6 +526,33 @@ unsafe fn forward_settings_msg(
         }
         _ => None,
     }
+}
+
+fn resize_settings_window(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    let w = (lparam.0 & 0xFFFF) as u32;
+    let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+    with_app(|app| {
+        if let Some(win) = &mut app.settings_win {
+            win.on_resize(&app.gfx, w, h, dpi);
+            win.paint(&app.config, &app.fmts);
+        }
+    });
+    Some(LRESULT(0))
+}
+
+fn close_settings_window_now() -> Option<LRESULT> {
+    let close_h = with_app(|app| {
+        app.flush_config_if_dirty();
+        app.settings_win
+            .take()
+            .map(|win| win.release_target_for_close(&app.gfx))
+    })
+    .flatten();
+    if let Some(h) = close_h {
+        let _ok = unsafe { DestroyWindow(h) };
+    }
+    Some(LRESULT(0))
 }
 
 fn paint_settings_window(hwnd: HWND) -> Option<LRESULT> {
@@ -562,7 +581,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => handle_nc_hittest(hwnd, lparam),
         WM_PAINT => handle_paint_msg(hwnd),
-        WM_SIZE => handle_size_msg(hwnd, lparam),
+        WM_SIZE => handle_size_msg(hwnd, wparam, lparam),
         WM_DPICHANGED => handle_dpi_changed_msg(hwnd, wparam, lparam),
         WM_APP_DECODE_READY => {
             with_app(AppController::on_decode_ready);
@@ -593,6 +612,7 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            with_app(AppController::flush_config_if_dirty);
             let _d = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
@@ -651,16 +671,19 @@ fn handle_paint_msg(hwnd: HWND) -> LRESULT {
     LRESULT(0)
 }
 
-fn handle_size_msg(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+fn handle_size_msg(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let w = (lparam.0 & 0xFFFF) as u32;
     let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-    if w > 0 && h > 0 {
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-        with_app(|app| {
-            app.sync_surface_size(w, h, dpi);
-            app.paint();
-        });
+    if wparam.0 == SIZE_MINIMIZED as usize || w == 0 || h == 0 {
+        with_app(AppController::on_minimized);
+        return LRESULT(0);
     }
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+    with_app(|app| {
+        app.on_restored_if_minimized();
+        app.sync_surface_size(w, h, dpi);
+        app.paint();
+    });
     LRESULT(0)
 }
 
@@ -865,6 +888,15 @@ fn handle_lbutton_down(hwnd: HWND, (x_px, y_px): (f32, f32)) {
         }
         if app.viewport.on_mouse_down(x_px, y_px, alt) {
             unsafe { SetCapture(hwnd) };
+            return;
+        }
+        if app.config.mouse.click_edges_to_turn && app.source.is_some() {
+            let w_px = app.target.width_px as f32;
+            if x_px < w_px * 0.16 {
+                app.navigate_delta(-1, AlignOnOpen::Top);
+            } else if x_px > w_px * 0.84 {
+                app.navigate_delta(1, AlignOnOpen::Top);
+            }
         }
     });
 }
@@ -1019,7 +1051,28 @@ fn dispatch_modifier_key(
     false
 }
 
+fn pan_by_arrow_key(app: &mut AppController, vk: u16) -> bool {
+    let step = app.config.mouse.wheel_scroll_step_px as f32;
+    let delta = match vk {
+        k if k == VK_LEFT.0 => (step, 0.0),
+        k if k == VK_RIGHT.0 => (-step, 0.0),
+        k if k == VK_UP.0 => (0.0, step),
+        k if k == VK_DOWN.0 => (0.0, -step),
+        _ => return false,
+    };
+    if app.viewport.on_mouse_down(0.0, 0.0, false) {
+        let now = app.now_ms();
+        let act = app.viewport.on_mouse_move(delta.0, delta.1, now);
+        app.viewport.on_mouse_up();
+        app.apply_viewport_action(act);
+    }
+    true
+}
+
 fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16) -> bool {
+    if app.config.general.arrow_keys_pan_only && pan_by_arrow_key(app, vk) {
+        return true;
+    }
     if vk == VK_RIGHT.0 || vk == VK_NEXT.0 || vk == VK_SPACE.0 {
         app.navigate_delta(1, AlignOnOpen::Top);
         return true;

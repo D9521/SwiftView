@@ -48,12 +48,22 @@ fn install_crash_hook() {
     }));
 }
 
+const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
+
 fn write_crash_log(message: &str) {
     let Ok(dir) = AppConfig::app_data_dir() else {
         return;
     };
     let _mk = fs::create_dir_all(&dir);
     let path = dir.join("crash.log");
+    // Bound crash.log size to <= 512 KiB via simple 1-generation rotation.
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() >= MAX_CRASH_LOG_BYTES
+    {
+        let backup = dir.join("crash.log.old");
+        let _rm = fs::remove_file(&backup);
+        let _mv = fs::rename(&path, &backup);
+    }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

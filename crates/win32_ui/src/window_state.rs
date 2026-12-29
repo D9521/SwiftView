@@ -53,6 +53,8 @@ pub static IS_FULLSCREEN_FLAG: AtomicBool = AtomicBool::new(false);
 pub const TIMER_ANIMATION: usize = 1;
 pub const TIMER_SLIDESHOW: usize = 2;
 pub const TIMER_TOAST: usize = 3;
+pub const TIMER_CONFIG_SAVE: usize = 4;
+const CONFIG_DEBOUNCE_MS: u32 = 800;
 
 pub struct AppController {
     pub hwnd: HWND,
@@ -94,6 +96,9 @@ pub struct AppController {
     pub start_instant: Instant,
     pub last_layout: Option<OverlayLayout>,
     pub settings_win: Option<Box<SettingsWindow>>,
+    pub is_minimized: bool,
+    config_dirty: bool,
+    last_saved_toml: String,
 }
 
 impl AppController {
@@ -105,6 +110,9 @@ impl AppController {
         gfx.sync_max_tile_size(&target.dc);
         let fmts = UiTextFormats::new(&gfx.dwrite_factory)?;
         let page_cache = PageCache::new(config.cache_budget_bytes());
+        let gpu_budget = config.cache_budget_bytes().min(512 * 1024 * 1024);
+        let last_saved_toml = config.serialize_pretty().unwrap_or_default();
+        let strip_gap = config.view.strip_gap_px as f32;
         let mut viewport = ViewportController::new(target.width_px as f32, target.height_px as f32);
         apply_default_zoom_preset(&mut viewport, &config, 0);
         let view_mode = default_view_mode_from_cfg(&config);
@@ -118,7 +126,7 @@ impl AppController {
             gfx,
             target,
             fmts,
-            gpu_cache: GpuTextureCache::new(16),
+            gpu_cache: GpuTextureCache::new(16, gpu_budget),
             config,
             page_cache,
             preload_pool: None,
@@ -127,7 +135,7 @@ impl AppController {
             source_id: 0,
             current_index: 0,
             view_mode,
-            strip_layout: StripLayout::new(0, 900.0, 8.0),
+            strip_layout: StripLayout::new(0, 900.0, strip_gap),
             strip_scroll_y: 0.0,
             page_dims: HashMap::new(),
             pending_align: AlignOnOpen::Top,
@@ -153,6 +161,9 @@ impl AppController {
             start_instant: Instant::now(),
             last_layout: None,
             settings_win: None,
+            is_minimized: false,
+            config_dirty: false,
+            last_saved_toml,
         })
     }
 
@@ -197,7 +208,85 @@ impl AppController {
         self.context_menu = None;
     }
 
+    /// Marks config dirty and schedules a debounced (800ms) SSD-friendly disk save.
+    pub fn mark_config_dirty(&mut self) {
+        self.config_dirty = true;
+        // SAFETY: Resetting one-shot debounce timer on UI thread to coalesce rapid setting clicks.
+        unsafe {
+            let _t = SetTimer(Some(self.hwnd), TIMER_CONFIG_SAVE, CONFIG_DEBOUNCE_MS, None);
+        }
+    }
+
+    /// Flushes pending config changes to disk ONLY if serialized TOML actually differs
+    /// from the last persisted snapshot (zero disk reads or writes when unchanged).
+    pub fn flush_config_if_dirty(&mut self) {
+        // SAFETY: Stopping pending debounce timer before flushing.
+        unsafe {
+            let _k = KillTimer(Some(self.hwnd), TIMER_CONFIG_SAVE);
+        }
+        if !self.config_dirty {
+            return;
+        }
+        self.config_dirty = false;
+        let Ok(serialized) = self.config.serialize_pretty() else {
+            return;
+        };
+        if serialized == self.last_saved_toml {
+            return;
+        }
+        if let Ok(path) = AppConfig::default_config_path()
+            && AppConfig::save_serialized_to(&serialized, &path).is_ok()
+        {
+            self.last_saved_toml = serialized;
+        }
+    }
+
+    /// Enters low-power idle state when minimized: pauses timers, flushes pending config,
+    /// and releases rebuildable GPU textures + non-pinned preloaded pages.
+    pub fn on_minimized(&mut self) {
+        if self.is_minimized {
+            return;
+        }
+        self.is_minimized = true;
+        self.flush_config_if_dirty();
+        // SAFETY: Killing periodic animation and slideshow timers so minimized app wakes 0 times/s.
+        unsafe {
+            let _k1 = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
+            let _k2 = KillTimer(Some(self.hwnd), TIMER_SLIDESHOW);
+        }
+        if self.config.performance.release_gpu_on_minimize {
+            let pinned = self.pinned_keys();
+            self.gpu_cache.clear();
+            self.page_cache.trim_keep_pinned(&pinned);
+            self.gfx.flush_deferred_releases();
+        }
+    }
+
+    /// Restores active timers and preload window cleanly when returning from minimized state.
+    pub fn on_restored_if_minimized(&mut self) {
+        if !self.is_minimized {
+            return;
+        }
+        self.is_minimized = false;
+        self.update_animation_timer();
+        if self.slideshow_active {
+            // SAFETY: Resuming active slideshow timer after restore.
+            unsafe {
+                let _t = SetTimer(
+                    Some(self.hwnd),
+                    TIMER_SLIDESHOW,
+                    self.config.files.slideshow_interval_ms,
+                    None,
+                );
+            }
+        }
+        self.request_current_window();
+    }
+
     pub fn show_toast(&mut self, msg: impl Into<String>) {
+        if !self.config.view.show_toast {
+            return;
+        }
         self.toast_text = Some(msg.into());
         self.toast_until = Some(Instant::now() + Duration::from_millis(2400));
         // SAFETY: Setting one-shot toast expiration timer on UI thread.
@@ -236,14 +325,17 @@ impl AppController {
         let total = arc_src.len();
         self.source = Some(arc_src);
         self.current_index = focus_idx.min(total.saturating_sub(1));
-        self.strip_layout = StripLayout::new(total, (self.target.width_px as f32).min(1100.0), 8.0);
+        let gap = self.config.view.strip_gap_px as f32;
+        self.strip_layout = StripLayout::new(total, (self.target.width_px as f32).min(1100.0), gap);
         self.strip_scroll_y = 0.0;
         self.pending_align = AlignOnOpen::Top;
         self.anim_frame_idx = 0;
 
-        if let Some(p) = recent {
+        if !self.config.general.skip_save_recent
+            && let Some(p) = recent
+        {
             self.config.push_recent(&p.to_string_lossy());
-            let _saved = self.config.save_default();
+            self.mark_config_dirty();
         }
         self.request_current_window();
         self.invalidate();
@@ -436,7 +528,7 @@ impl AppController {
     pub fn toggle_hdr(&mut self) {
         self.config.performance.enable_hdr = !self.config.performance.enable_hdr;
         self.apply_hdr_preference();
-        let _saved = self.config.save_default();
+        self.mark_config_dirty();
         self.invalidate();
     }
 
@@ -473,8 +565,9 @@ impl AppController {
 
     pub fn on_settings_config_changed(&mut self) {
         let pinned = self.pinned_keys();
-        self.page_cache
-            .set_budget_bytes(self.config.cache_budget_bytes(), &pinned);
+        let budget = self.config.cache_budget_bytes();
+        self.page_cache.set_budget_bytes(budget, &pinned);
+        self.gpu_cache.set_max_bytes(budget.min(512 * 1024 * 1024));
         self.apply_hdr_preference();
         post_app_msg(self.hwnd, WM_APP_SYNC_TOPMOST);
         if let ViewMode::DoubleRtl { .. } | ViewMode::DoubleLtr { .. } = self.view_mode {
@@ -485,7 +578,15 @@ impl AppController {
                 ViewMode::DoubleLtr { cover_alone: cover }
             };
         }
-        let _saved = self.config.save_default();
+        if let Some(src) = &self.source {
+            let gap = self.config.view.strip_gap_px as f32;
+            self.strip_layout =
+                StripLayout::new(src.len(), (self.target.width_px as f32).min(1100.0), gap);
+            for (&idx, &(w, h)) in &self.page_dims {
+                let _d = self.strip_layout.update_page_dims(idx, w, h, 0.0);
+            }
+        }
+        self.mark_config_dirty();
         self.invalidate();
     }
 
@@ -503,7 +604,7 @@ impl AppController {
                 None
             }
             SettingsAction::CloseRequested => {
-                let _saved = self.config.save_default();
+                self.flush_config_if_dirty();
                 self.settings_win
                     .take()
                     .map(|win| win.release_target_for_close(&self.gfx))
@@ -514,6 +615,7 @@ impl AppController {
 
     pub fn on_timer(&mut self, timer_id: usize) {
         match timer_id {
+            TIMER_CONFIG_SAVE => self.flush_config_if_dirty(),
             TIMER_TOAST => {
                 if self.toast_until.is_some_and(|t| Instant::now() >= t) {
                     self.toast_text = None;
@@ -522,10 +624,10 @@ impl AppController {
                     self.invalidate();
                 }
             }
-            TIMER_SLIDESHOW if self.slideshow_active => {
+            TIMER_SLIDESHOW if self.slideshow_active && !self.is_minimized => {
                 self.navigate_delta(1, AlignOnOpen::Top);
             }
-            TIMER_ANIMATION => {
+            TIMER_ANIMATION if !self.is_minimized => {
                 if let Some(img) = self.page_cache.get(self.source_id, self.current_index)
                     && img.is_animated()
                 {
@@ -678,7 +780,7 @@ impl AppController {
             }
             HitTarget::TopPin => {
                 self.config.view.pin_top_bar = !self.config.view.pin_top_bar;
-                let _s = self.config.save_default();
+                self.mark_config_dirty();
                 self.invalidate();
             }
             _ => {}
@@ -726,7 +828,7 @@ impl AppController {
             }
             HitTarget::PillPin => {
                 self.config.view.pin_bottom_bar = !self.config.view.pin_bottom_bar;
-                let _s = self.config.save_default();
+                self.mark_config_dirty();
                 self.invalidate();
             }
             HitTarget::ThumbItem(idx) => self.navigate_to(idx, AlignOnOpen::Top),
@@ -880,7 +982,7 @@ impl AppController {
             MenuCommand::ToggleBookmark => self.toggle_current_bookmark(),
             MenuCommand::ToggleAlwaysOnTop => {
                 self.config.general.always_on_top = !self.config.general.always_on_top;
-                let _s = self.config.save_default();
+                self.mark_config_dirty();
                 post_app_msg(self.hwnd, WM_APP_SYNC_TOPMOST);
                 self.show_toast(if self.config.general.always_on_top {
                     "已啟用最上層顯示"
@@ -937,7 +1039,7 @@ impl AppController {
                     let s = folder.to_string_lossy().into_owned();
                     if !self.config.files.copy_to_folders.contains(&s) {
                         self.config.files.copy_to_folders.push(s);
-                        let _saved = self.config.save_default();
+                        self.mark_config_dirty();
                         self.show_toast("已新增快捷複製資料夾");
                     }
                 }
@@ -948,7 +1050,7 @@ impl AppController {
 
     fn apply_sort_order(&mut self, order: SortOrder) {
         self.config.general.sort_order = order;
-        let _s = self.config.save_default();
+        self.mark_config_dirty();
         let reopen = self.source.as_ref().map(|s| {
             s.fs_path_for_entry(self.current_index)
                 .unwrap_or_else(|| s.container_path().to_path_buf())
@@ -962,7 +1064,7 @@ impl AppController {
     fn toggle_current_bookmark(&mut self) {
         if let Some(key) = self.current_bookmark_key() {
             let added = self.config.toggle_bookmark(&key);
-            let _s = self.config.save_default();
+            self.mark_config_dirty();
             self.show_toast(if added {
                 "已加入書籤"
             } else {
@@ -1354,15 +1456,21 @@ impl AppController {
         }
     }
 
-    fn update_animation_timer(&self) {
+    fn update_animation_timer(&mut self) {
         unsafe {
             let _k = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
         }
-        if let Some(src) = &self.source
-            && self.current_index < src.len()
-            && self.page_cache.contains(self.source_id, self.current_index)
+        if self.is_minimized {
+            return;
+        }
+        if let Some(img) = self.page_cache.get(self.source_id, self.current_index)
+            && img.is_animated()
         {
-            let _t = unsafe { SetTimer(Some(self.hwnd), TIMER_ANIMATION, 60, None) };
+            let delay = img
+                .frames
+                .get(self.anim_frame_idx)
+                .map_or(60, |f| f.delay_ms.max(16));
+            let _t = unsafe { SetTimer(Some(self.hwnd), TIMER_ANIMATION, delay, None) };
         }
     }
 

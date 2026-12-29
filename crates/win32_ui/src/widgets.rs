@@ -9,8 +9,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
-    IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 use windows_numerics::Vector2;
@@ -89,24 +89,30 @@ impl RectF {
 }
 
 /// Device-independent DirectWrite text formats shared by overlay, menus, and F5 settings.
+/// Single-line formats enforce `DWRITE_TRIMMING_GRANULARITY_CHARACTER` ellipsis (`overflow: elide`),
+/// and multi-line formats enforce clean word wrapping so text never overflows or collides.
 pub struct UiTextFormats {
+    pub small_left: IDWriteTextFormat,
     pub small_center: IDWriteTextFormat,
     pub normal_left: IDWriteTextFormat,
     pub normal_center: IDWriteTextFormat,
     pub right_small: IDWriteTextFormat,
     pub bold_left: IDWriteTextFormat,
     pub hud_left: IDWriteTextFormat,
+    pub wrap_muted: IDWriteTextFormat,
 }
 
 impl UiTextFormats {
     pub fn new(dwrite: &IDWriteFactory) -> WinResult<Self> {
         Ok(Self {
-            small_center: make_format(dwrite, 12.5, false, AlignH::Center, true)?,
-            normal_left: make_format(dwrite, 13.0, false, AlignH::Left, true)?,
-            normal_center: make_format(dwrite, 13.5, false, AlignH::Center, true)?,
-            right_small: make_format(dwrite, 12.0, false, AlignH::Right, true)?,
-            bold_left: make_format(dwrite, 15.0, true, AlignH::Left, true)?,
-            hud_left: make_format(dwrite, 12.5, false, AlignH::Left, false)?,
+            small_left: make_format(dwrite, 12.0, false, AlignH::Left, true, true)?,
+            small_center: make_format(dwrite, 12.5, false, AlignH::Center, true, true)?,
+            normal_left: make_format(dwrite, 13.0, false, AlignH::Left, true, true)?,
+            normal_center: make_format(dwrite, 13.5, false, AlignH::Center, true, true)?,
+            right_small: make_format(dwrite, 12.0, false, AlignH::Right, true, true)?,
+            bold_left: make_format(dwrite, 16.0, true, AlignH::Left, true, true)?,
+            hud_left: make_format(dwrite, 12.5, false, AlignH::Left, false, true)?,
+            wrap_muted: make_format(dwrite, 12.0, false, AlignH::Left, false, false)?,
         })
     }
 }
@@ -124,6 +130,7 @@ fn make_format(
     bold: bool,
     align_h: AlignH,
     center_v: bool,
+    elide_single_line: bool,
 ) -> WinResult<IDWriteTextFormat> {
     let font: Vec<u16> = "Microsoft JhengHei UI\0".encode_utf16().collect();
     let locale: Vec<u16> = "zh-TW\0".encode_utf16().collect();
@@ -149,7 +156,7 @@ fn make_format(
         AlignH::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
         AlignH::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
     };
-    // SAFETY: Configuring alignment and wrapping on newly created text format.
+    // SAFETY: Configuring alignment, wrapping, and ellipsis trimming on newly created text format.
     unsafe {
         fmt.SetTextAlignment(text_align)?;
         fmt.SetParagraphAlignment(if center_v {
@@ -157,8 +164,18 @@ fn make_format(
         } else {
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR
         })?;
-        if center_v {
+        if elide_single_line {
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _t = fmt.SetTrimming(&trim, Some(&sign));
+            }
+        } else {
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
         }
     }
     Ok(fmt)

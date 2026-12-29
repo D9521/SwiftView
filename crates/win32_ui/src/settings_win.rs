@@ -1,13 +1,15 @@
-//! On-demand Owned Dark Direct2D 8-tab Preferences Window (`F5`) styled after BandiView.
+//! On-demand Owned Dark Direct2D 10-tab Preferences Window (`F5`) styled after BandiView.
 //!
 //! Created lazily only when the user presses `F5`, shares `GraphicsContext` and `&mut AppConfig`
-//! directly on the main UI thread (zero IPC), and destroys its `WindowSwapTarget` (`SetTarget(None)`
-//! + `flush_deferred_releases`) immediately on close without calling global WorkingSet Trim.
+//! directly on the main UI thread (zero IPC), supports smooth mouse-wheel scrolling and window
+//! resizing down to `820×580dip`, and destroys its `WindowSwapTarget` (`SetTarget(None)` +
+//! `flush_deferred_releases`) immediately on close without calling global WorkingSet Trim.
 
 use std::sync::Once;
 
 use swiftview_core::config::AppConfig;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -15,19 +17,23 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetWindowLongPtrW, GetWindowRect, IDC_ARROW, LoadCursorW, RegisterClassW, SW_SHOW,
+    GetWindowLongPtrW, GetWindowRect, IDC_ARROW, LoadCursorW, MINMAXINFO, RegisterClassW, SW_SHOW,
     SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SIZE, WNDCLASSW, WS_CAPTION,
-    WS_CLIPSIBLINGS, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE,
+    WNDCLASSW, WS_CAPTION, WS_CLIPSIBLINGS, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
 use crate::graphics::{GraphicsContext, WindowSwapTarget};
 use crate::icons::draw_icon;
-use crate::menu::{open_dir_in_explorer, pick_folder};
+use crate::menu::{
+    export_config_backup, open_dir_in_explorer, open_windows_default_apps, pick_folder,
+};
 use crate::settings_tabs::{
-    ControlBox, ControlId, ControlKind, FOOTER_H_DIP, SIDEBAR_W_DIP, SettingsPageLayout, TAB_SPECS,
-    build_settings_layout,
+    CONTENT_PAD_LEFT_DIP, ControlBox, ControlId, ControlKind, DEFAULT_SETTINGS_H_DIP,
+    DEFAULT_SETTINGS_W_DIP, FOOTER_H_DIP, LabelStyle, MIN_SETTINGS_H_DIP, MIN_SETTINGS_W_DIP,
+    SCROLLBAR_W_DIP, SIDEBAR_W_DIP, SettingsPageLayout, TAB_SPECS, TextBox, build_settings_layout,
 };
 use crate::widgets::{
     COLOR_ACCENT, COLOR_CARD_BG, COLOR_CONTROL_BG, COLOR_DIVIDER, COLOR_PANEL_BG, COLOR_SIDEBAR_BG,
@@ -35,8 +41,6 @@ use crate::widgets::{
 };
 
 const SETTINGS_CLASS: PCWSTR = w!("SwiftViewSettingsWindowClass");
-const WIN_W_DIP: f32 = 790.0;
-const WIN_H_DIP: f32 = 570.0;
 
 static REGISTER_SETTINGS_CLASS: Once = Once::new();
 
@@ -53,8 +57,12 @@ pub struct SettingsWindow {
     pub hwnd: HWND,
     target: WindowSwapTarget,
     active_tab: usize,
+    scroll_y: f32,
+    max_scroll_y: f32,
     hovered_idx: Option<usize>,
+    status_hint: String,
     controls: Vec<ControlBox>,
+    content_viewport: RectF,
 }
 
 impl SettingsWindow {
@@ -69,8 +77,8 @@ impl SettingsWindow {
         // SAFETY: Querying owner DPI and rect to center owned settings dialog.
         let dpi = unsafe { GetDpiForWindow(owner) }.max(96) as f32;
         let scale = dpi / 96.0;
-        let w_px = (WIN_W_DIP * scale).round() as i32;
-        let h_px = (WIN_H_DIP * scale).round() as i32;
+        let w_px = (DEFAULT_SETTINGS_W_DIP * scale).round() as i32;
+        let h_px = (DEFAULT_SETTINGS_H_DIP * scale).round() as i32;
 
         let mut owner_rc = RECT::default();
         // SAFETY: Standard window rect query on valid owner HWND.
@@ -78,14 +86,14 @@ impl SettingsWindow {
         let x = owner_rc.left + ((owner_rc.right - owner_rc.left) - w_px) / 2;
         let y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - h_px) / 2;
 
-        // SAFETY: Creating Owned Win32 window on UI thread.
+        // SAFETY: Creating resizable Owned Win32 window on UI thread.
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_DLGMODALFRAME,
                 SETTINGS_CLASS,
                 w!("SwiftView 設定 (F5)"),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPSIBLINGS,
+                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPSIBLINGS,
                 x.max(20),
                 y.max(20),
                 w_px,
@@ -113,8 +121,12 @@ impl SettingsWindow {
             hwnd,
             target,
             active_tab: 0,
+            scroll_y: 0.0,
+            max_scroll_y: 0.0,
             hovered_idx: None,
+            status_hint: "變更即時套用（自動防抖寫入設定檔）".to_owned(),
             controls: Vec::new(),
+            content_viewport: RectF::default(),
         });
 
         // SAFETY: Showing and bringing owned settings window to foreground.
@@ -137,6 +149,19 @@ impl SettingsWindow {
         let _res = self.target.resize(gfx, w_px, h_px, dpi);
     }
 
+    pub fn on_wheel(&mut self, wheel_delta: i16) -> bool {
+        if self.max_scroll_y <= 0.0 {
+            return false;
+        }
+        let step = -(f32::from(wheel_delta) / 120.0) * 48.0;
+        let next = (self.scroll_y + step).clamp(0.0, self.max_scroll_y);
+        if (next - self.scroll_y).abs() > 0.5 {
+            self.scroll_y = next;
+            return true;
+        }
+        false
+    }
+
     pub fn rebuild_target(&mut self, gfx: &GraphicsContext) -> WinResult<()> {
         let dpi = self.target.dpi;
         self.target = WindowSwapTarget::create(gfx, self.hwnd, dpi, false)?;
@@ -145,7 +170,10 @@ impl SettingsWindow {
 
     pub fn paint(&mut self, cfg: &AppConfig, fmts: &UiTextFormats) {
         let (w_dip, h_dip) = self.target.size_dip();
-        let layout = build_settings_layout(self.active_tab, w_dip, h_dip, cfg);
+        let layout = build_settings_layout(self.active_tab, w_dip, h_dip, self.scroll_y, cfg);
+        self.max_scroll_y = layout.max_scroll_y;
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+        self.content_viewport = layout.content_viewport;
 
         let Ok(painter) = UiPainter::new(&self.target.dc) else {
             return;
@@ -156,14 +184,18 @@ impl SettingsWindow {
             self.target.dc.Clear(Some(&COLOR_PANEL_BG));
         }
 
-        draw_chrome(
+        draw_window_frame(
             &painter,
             fmts,
-            self.active_tab,
-            w_dip,
-            h_dip,
+            DrawFrameCtx {
+                active_tab: self.active_tab,
+                w_dip,
+                h_dip,
+                scroll_y: self.scroll_y,
+                hovered_idx: self.hovered_idx,
+                status_hint: &self.status_hint,
+            },
             &layout,
-            self.hovered_idx,
         );
         self.controls = layout.controls;
 
@@ -174,9 +206,8 @@ impl SettingsWindow {
 
     pub fn on_mouse_move(&mut self, x_px: f32, y_px: f32) -> bool {
         let scale = self.target.dpi / 96.0;
-        let x = x_px / scale;
-        let y = y_px / scale;
-        let next = self.controls.iter().position(|c| c.rect.contains(x, y));
+        let (x, y) = (x_px / scale, y_px / scale);
+        let next = self.hit_test_control(x, y);
         if next != self.hovered_idx {
             self.hovered_idx = next;
             return true;
@@ -186,12 +217,35 @@ impl SettingsWindow {
 
     pub fn on_click(&mut self, x_px: f32, y_px: f32, cfg: &mut AppConfig) -> SettingsAction {
         let scale = self.target.dpi / 96.0;
-        let x = x_px / scale;
-        let y = y_px / scale;
-        let Some(ctrl) = self.controls.iter().find(|c| c.rect.contains(x, y)) else {
+        let (x, y) = (x_px / scale, y_px / scale);
+        let Some(idx) = self.hit_test_control(x, y) else {
             return SettingsAction::None;
         };
-        apply_control_click(ctrl.id, self.hwnd, &mut self.active_tab, cfg)
+        let Some(ctrl) = self.controls.get(idx) else {
+            return SettingsAction::None;
+        };
+        let prev_tab = self.active_tab;
+        let action = apply_control_click(
+            ctrl.id,
+            self.hwnd,
+            &mut self.active_tab,
+            &mut self.status_hint,
+            cfg,
+        );
+        if self.active_tab != prev_tab {
+            self.scroll_y = 0.0;
+            self.hovered_idx = None;
+        }
+        action
+    }
+
+    fn hit_test_control(&self, x: f32, y: f32) -> Option<usize> {
+        self.controls.iter().position(|c| {
+            if c.in_content_scroll && !self.content_viewport.contains(x, y) {
+                return false;
+            }
+            c.rect.contains(x, y)
+        })
     }
 
     /// Detaches and drops `WindowSwapTarget` (`SetTarget(None)` + flush) and returns the `HWND`.
@@ -209,16 +263,36 @@ impl SettingsWindow {
     }
 }
 
-fn draw_chrome(
-    p: &UiPainter<'_>,
-    fmts: &UiTextFormats,
+struct DrawFrameCtx<'a> {
     active_tab: usize,
     w_dip: f32,
     h_dip: f32,
-    layout: &SettingsPageLayout,
+    scroll_y: f32,
     hovered_idx: Option<usize>,
+    status_hint: &'a str,
+}
+
+fn draw_window_frame(
+    p: &UiPainter<'_>,
+    fmts: &UiTextFormats,
+    ctx: DrawFrameCtx<'_>,
+    layout: &SettingsPageLayout,
 ) {
-    let footer_y = (h_dip - FOOTER_H_DIP).max(200.0);
+    let footer_y = (ctx.h_dip - FOOTER_H_DIP).max(200.0);
+
+    // Clipped scrollable content region (never bleeds over sidebar or footer).
+    let clip_d2d = layout.content_viewport.to_d2d();
+    // SAFETY: Balanced PushAxisAlignedClip / PopAxisAlignedClip on active D2D DeviceContext.
+    unsafe {
+        p.dc.PushAxisAlignedClip(&clip_d2d, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    }
+    draw_scrollable_content(p, fmts, &ctx, layout);
+    // SAFETY: Restoring unclipped drawing for sidebar and fixed footer.
+    unsafe { p.dc.PopAxisAlignedClip() };
+
+    draw_scrollbar(p, layout, ctx.scroll_y);
+
+    // Left sidebar + bottom footer chrome
     p.fill_rect(
         RectF::new(0.0, 0.0, SIDEBAR_W_DIP, footer_y),
         COLOR_SIDEBAR_BG,
@@ -232,15 +306,43 @@ fn draw_chrome(
         COLOR_DIVIDER,
     );
     p.fill_rect(
-        RectF::new(0.0, footer_y, w_dip, FOOTER_H_DIP),
+        RectF::new(0.0, footer_y, ctx.w_dip, FOOTER_H_DIP),
         COLOR_SIDEBAR_BG,
     );
-    p.draw_line(0.0, footer_y, w_dip, footer_y, 1.0, COLOR_DIVIDER);
+    p.draw_line(0.0, footer_y, ctx.w_dip, footer_y, 1.0, COLOR_DIVIDER);
 
-    let title = TAB_SPECS.get(active_tab).map_or("設定", |t| t.1);
+    if layout.footer_status_rect.w > 80.0 {
+        p.draw_text(
+            ctx.status_hint,
+            layout.footer_status_rect,
+            &fmts.small_left,
+            COLOR_TEXT_MUTED,
+        );
+    }
+
+    for (idx, ctrl) in layout.controls.iter().enumerate() {
+        if !ctrl.in_content_scroll {
+            draw_control(p, fmts, ctrl, ctx.hovered_idx == Some(idx));
+        }
+    }
+}
+
+fn draw_scrollable_content(
+    p: &UiPainter<'_>,
+    fmts: &UiTextFormats,
+    ctx: &DrawFrameCtx<'_>,
+    layout: &SettingsPageLayout,
+) {
+    let title = TAB_SPECS.get(ctx.active_tab).map_or("設定", |t| t.1);
+    let title_w = (ctx.w_dip - SIDEBAR_W_DIP - CONTENT_PAD_LEFT_DIP * 2.0).max(160.0);
     p.draw_text(
         title,
-        RectF::new(SIDEBAR_W_DIP + 24.0, 16.0, 260.0, 28.0),
+        RectF::new(
+            SIDEBAR_W_DIP + CONTENT_PAD_LEFT_DIP,
+            16.0 - ctx.scroll_y,
+            title_w,
+            32.0,
+        ),
         &fmts.bold_left,
         COLOR_TEXT_HOVER,
     );
@@ -252,22 +354,45 @@ fn draw_chrome(
     for &(x1, x2, y) in &layout.row_dividers {
         p.draw_line(x1, y, x2, y, 1.0, COLOR_DIVIDER);
     }
-    for lbl in &layout.labels {
-        let fg = if lbl.muted {
-            COLOR_TEXT_MUTED
-        } else {
-            COLOR_TEXT
-        };
-        let fmt = if lbl.muted {
-            &fmts.hud_left
-        } else {
-            &fmts.normal_left
-        };
-        p.draw_text(&lbl.text, RectF::new(lbl.x, lbl.y, lbl.w, 44.0), fmt, fg);
+    for tb in &layout.texts {
+        draw_text_box(p, fmts, tb);
     }
     for (idx, ctrl) in layout.controls.iter().enumerate() {
-        draw_control(p, fmts, ctrl, hovered_idx == Some(idx));
+        if ctrl.in_content_scroll {
+            draw_control(p, fmts, ctrl, ctx.hovered_idx == Some(idx));
+        }
     }
+}
+
+fn draw_scrollbar(p: &UiPainter<'_>, layout: &SettingsPageLayout, scroll_y: f32) {
+    if layout.max_scroll_y <= 0.5 {
+        return;
+    }
+    let track_h = (layout.content_viewport.h - 24.0).max(40.0);
+    let visible_ratio =
+        (layout.content_viewport.h / layout.content_total_h.max(1.0)).clamp(0.12, 1.0);
+    let thumb_h = (track_h * visible_ratio).max(28.0);
+    let frac = (scroll_y / layout.max_scroll_y).clamp(0.0, 1.0);
+    let thumb_y = 12.0 + (track_h - thumb_h) * frac;
+    let thumb_x = layout.content_viewport.right() - SCROLLBAR_W_DIP - 6.0;
+    p.fill_rounded(
+        RectF::new(thumb_x, thumb_y, SCROLLBAR_W_DIP, thumb_h),
+        SCROLLBAR_W_DIP * 0.5,
+        rgba_u8(0x6C, 0x6C, 0x6C, 180),
+    );
+}
+
+fn draw_text_box(p: &UiPainter<'_>, fmts: &UiTextFormats, tb: &TextBox) {
+    let (fmt, color) = match tb.style {
+        LabelStyle::Normal => (&fmts.normal_left, COLOR_TEXT),
+        LabelStyle::SectionTitle => (&fmts.normal_left, COLOR_TEXT_HOVER),
+        LabelStyle::MutedWrap => (&fmts.wrap_muted, COLOR_TEXT_MUTED),
+        LabelStyle::AccentPreview => (&fmts.small_left, COLOR_ACCENT),
+        LabelStyle::TableHeader => (&fmts.small_left, COLOR_TEXT_HOVER),
+        LabelStyle::TableCell => (&fmts.small_left, COLOR_TEXT),
+        LabelStyle::TableMuted => (&fmts.small_left, COLOR_TEXT_MUTED),
+    };
+    p.draw_text(&tb.text, tb.rect, fmt, color);
 }
 
 fn draw_control(p: &UiPainter<'_>, fmts: &UiTextFormats, ctrl: &ControlBox, hovered: bool) {
@@ -297,6 +422,16 @@ fn draw_control(p: &UiPainter<'_>, fmts: &UiTextFormats, ctrl: &ControlBox, hove
             p.fill_rounded(ctrl.rect, 6.0, bg);
             p.draw_text(label, ctrl.rect, &fmts.small_center, COLOR_TEXT_HOVER);
         }
+        ControlKind::SecondaryButton(label) => {
+            let bg = if hovered {
+                rgba_u8(0x46, 0x46, 0x46, 255)
+            } else {
+                COLOR_CONTROL_BG
+            };
+            p.fill_rounded(ctrl.rect, 6.0, bg);
+            p.stroke_rounded(ctrl.rect, 6.0, 1.0, COLOR_DIVIDER);
+            p.draw_text(label, ctrl.rect, &fmts.small_center, COLOR_TEXT_HOVER);
+        }
         ControlKind::GhostButton(label) => {
             if hovered {
                 p.fill_rounded(ctrl.rect, 6.0, rgba_u8(0xFF, 0xFF, 0xFF, 20));
@@ -323,7 +458,7 @@ fn draw_sidebar_tab(
     if active {
         p.fill_rounded(rect, 6.0, rgba_u8(0xFF, 0xFF, 0xFF, 24));
         p.fill_rounded(
-            RectF::new(rect.x, rect.y + 7.0, 3.0, rect.h - 14.0),
+            RectF::new(rect.x, rect.y + 8.0, 3.0, rect.h - 16.0),
             1.5,
             COLOR_ACCENT,
         );
@@ -340,12 +475,12 @@ fn draw_sidebar_tab(
         p,
         RectF::new(rect.x + 8.0, rect.y, 26.0, rect.h),
         icon,
-        15.0,
+        15.5,
         ic,
     );
     p.draw_text(
         label,
-        RectF::new(rect.x + 38.0, rect.y, rect.w - 42.0, rect.h),
+        RectF::new(rect.x + 40.0, rect.y, rect.w - 46.0, rect.h),
         &fmts.normal_left,
         fg,
     );
@@ -382,6 +517,7 @@ fn apply_control_click(
     id: ControlId,
     hwnd: HWND,
     active_tab: &mut usize,
+    status_hint: &mut String,
     cfg: &mut AppConfig,
 ) -> SettingsAction {
     match id {
@@ -396,7 +532,13 @@ fn apply_control_click(
             *cfg = AppConfig::default();
             cfg.files.recent_files = recents;
             cfg.view.bookmarks = bookmarks;
+            *status_hint = "已恢復預設值（保留書籤與最近紀錄）".to_owned();
             return SettingsAction::ConfigChanged;
+        }
+        ControlId::OpenWindowsDefaultApps => {
+            open_windows_default_apps(hwnd);
+            *status_hint = "已開啟 Windows 預設應用程式設定".to_owned();
+            return SettingsAction::None;
         }
         ControlId::OpenConfigDir => {
             if let Ok(dir) = AppConfig::app_data_dir() {
@@ -405,9 +547,17 @@ fn apply_control_click(
             }
             return SettingsAction::None;
         }
+        ControlId::ExportConfigBackup => {
+            match export_config_backup(cfg) {
+                Ok(p) => *status_hint = format!("已匯出備份至 {}", p.display()),
+                Err(e) => *status_hint = format!("備份失敗：{e}"),
+            }
+            return SettingsAction::None;
+        }
         other => apply_setting_mutation(other, hwnd, cfg),
     }
     cfg.sanitize();
+    *status_hint = "設定已即時套用（自動防抖寫入磁碟）".to_owned();
     SettingsAction::ConfigChanged
 }
 
@@ -421,13 +571,15 @@ fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
         }
         ControlId::ToggleLoopNav => cfg.files.loop_navigation = !cfg.files.loop_navigation,
         ControlId::ToggleArchives => cfg.files.enable_archives = !cfg.files.enable_archives,
+        ControlId::SortBy(s) => cfg.general.sort_order = s,
         ControlId::TogglePinTop => cfg.view.pin_top_bar = !cfg.view.pin_top_bar,
         ControlId::TogglePinBottom => cfg.view.pin_bottom_bar = !cfg.view.pin_bottom_bar,
-        ControlId::PillSize(s) => cfg.view.pill_scale = s,
         ControlId::ToggleTitleDetails => cfg.view.show_title_details = !cfg.view.show_title_details,
         ControlId::ToggleCheckerboard => {
             cfg.view.show_alpha_checkerboard = !cfg.view.show_alpha_checkerboard
         }
+        ControlId::ToggleShowToast => cfg.view.show_toast = !cfg.view.show_toast,
+        ControlId::PillSize(s) => cfg.view.pill_scale = s,
         ControlId::CanvasBg(rgb) => cfg.view.canvas_bg_rgb = rgb,
         ControlId::DefaultZoom(z) => cfg.view.default_zoom = z,
         ControlId::DefaultView(v) => cfg.view.default_view_mode = v,
@@ -437,13 +589,12 @@ fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
         ControlId::ToggleDetectWide => {
             cfg.view.double_page_detect_wide = !cfg.view.double_page_detect_wide
         }
-        ControlId::SortBy(s) => cfg.general.sort_order = s,
-        ControlId::SlideshowMs(ms) => cfg.files.slideshow_interval_ms = ms,
-        other => apply_perf_mouse_file_mutation(other, hwnd, cfg),
+        ControlId::StripGap(px) => cfg.view.strip_gap_px = px,
+        other => apply_perf_mouse_misc_mutation(other, hwnd, cfg),
     }
 }
 
-fn apply_perf_mouse_file_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
+fn apply_perf_mouse_misc_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
     match id {
         ControlId::ToggleIcc => cfg.performance.enable_icc = !cfg.performance.enable_icc,
         ControlId::ToggleHdr => cfg.performance.enable_hdr = !cfg.performance.enable_hdr,
@@ -453,17 +604,30 @@ fn apply_perf_mouse_file_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig
         ControlId::ToggleAutoRotate => {
             cfg.performance.auto_rotate_exif = !cfg.performance.auto_rotate_exif
         }
+        ControlId::ToggleReleaseGpuMinimize => {
+            cfg.performance.release_gpu_on_minimize = !cfg.performance.release_gpu_on_minimize
+        }
         ControlId::CacheBudget(mb) => cfg.performance.cache_budget_mb = mb,
         ControlId::PreloadCount(b, a) => {
             cfg.performance.preload_before = b;
             cfg.performance.preload_after = a;
         }
+        ControlId::ToggleArrowPanOnly => {
+            cfg.general.arrow_keys_pan_only = !cfg.general.arrow_keys_pan_only
+        }
+        ControlId::ToggleSkipSaveRecent => {
+            cfg.general.skip_save_recent = !cfg.general.skip_save_recent
+        }
         ControlId::DoubleClick(v) => cfg.mouse.double_click_action = v,
+        ControlId::ToggleClickEdgesTurn => {
+            cfg.mouse.click_edges_to_turn = !cfg.mouse.click_edges_to_turn
+        }
         ControlId::MiddleClick(v) => cfg.mouse.middle_click_action = v,
         ControlId::WheelMode(v) => cfg.mouse.wheel_behavior = v,
         ControlId::EdgeDebounce(v) => cfg.mouse.edge_turn_debounce = v,
         ControlId::ScrollStep(px) => cfg.mouse.wheel_scroll_step_px = px,
         ControlId::ToggleInvertWheel => cfg.mouse.invert_wheel_turn = !cfg.mouse.invert_wheel_turn,
+        ControlId::SlideshowMs(ms) => cfg.files.slideshow_interval_ms = ms,
         ControlId::AddCopyFolder => {
             if let Some(folder) = pick_folder(hwnd) {
                 let s = folder.to_string_lossy().into_owned();
@@ -515,6 +679,19 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_GETMINMAXINFO {
+        let ptr = lparam.0 as *mut MINMAXINFO;
+        if !ptr.is_null() {
+            // SAFETY: Enforcing `820×580dip` minimum track size so layout budget is never violated.
+            unsafe {
+                let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                (*ptr).ptMinTrackSize.x = (MIN_SETTINGS_W_DIP * scale).round() as i32;
+                (*ptr).ptMinTrackSize.y = (MIN_SETTINGS_H_DIP * scale).round() as i32;
+            }
+        }
+        return LRESULT(0);
+    }
+
     let fwd = FORWARDER.with(std::cell::Cell::get);
     if let Some(handler) = fwd {
         // SAFETY: Calling UI-thread message router for settings window messages.
@@ -545,7 +722,7 @@ unsafe extern "system" fn settings_wnd_proc(
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
             LRESULT(0)
         }
-        WM_SIZE | WM_DPICHANGED | WM_LBUTTONDOWN | WM_MOUSEMOVE => {
+        WM_SIZE | WM_DPICHANGED | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_MOUSEWHEEL => {
             let _ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
