@@ -38,12 +38,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
     IsZoomed, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
-    WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
@@ -430,6 +430,17 @@ fn create_main_window(visible: bool) -> WinResult<HWND> {
             cyBottomHeight: 0,
         };
         let _dwm2 = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        // Trigger `WM_NCCALCSIZE` (`wparam = TRUE`) before first show so Windows drops the native
+        // title bar on startup instead of waiting for the first manual window resize.
+        let _frame = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
         DragAcceptFiles(hwnd, true);
 
         if visible {
@@ -576,7 +587,13 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_NCCALCSIZE if wparam.0 != 0 => handle_nccalcsize(hwnd, lparam),
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                handle_nccalcsize(hwnd, lparam)
+            } else {
+                LRESULT(0)
+            }
+        }
         WM_GETMINMAXINFO => handle_get_minmaxinfo(hwnd, lparam),
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => handle_nc_hittest(hwnd, lparam),
