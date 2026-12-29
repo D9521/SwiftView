@@ -1,8 +1,9 @@
 //! Native Win32 Per-Monitor V2 HiDPI frameless window, `GetMessageW` event loop,
-//! input routing, drag-and-drop, and built-in `--self-verify` release benchmark runner.
+//! maximized NCCALCSIZE inset, minimum track bounds, dark context menu routing, and `--self-verify`.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use swiftview_core::viewport::{AlignOnOpen, ViewMode, ZoomMode};
@@ -10,7 +11,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
+};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
@@ -25,30 +29,36 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F5,
-    VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_TAB,
+    VK_INSERT, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW,
-    IsZoomed, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
+    IsZoomed, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW, WS_EX_ACCEPTFILES,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
-use crate::menu::pick_open_file;
+use crate::menu::{MenuCommand, pick_open_file};
 use crate::overlay::HitTarget;
 use crate::settings_win::{SettingsWindow, set_settings_forwarder};
-use crate::window_state::{AppController, WM_APP_DECODE_READY};
+use crate::window_state::{
+    AppController, IS_FULLSCREEN_FLAG, WM_APP_DECODE_READY, WM_APP_SYNC_TOPMOST,
+    WM_APP_TOGGLE_FULLSCREEN,
+};
 
 const MAIN_CLASS: PCWSTR = w!("SwiftViewMainWindowClass");
 const RESIZE_BORDER_PX: i32 = 6;
+const MIN_WIN_W_DIP: f32 = 520.0;
+const MIN_WIN_H_DIP: f32 = 360.0;
 
 thread_local! {
     static APP_STATE: RefCell<Option<AppController>> = const { RefCell::new(None) };
@@ -64,18 +74,28 @@ impl Drop for ComStaGuard {
 
 /// Launches the SwiftView native Win32 + Direct2D window and runs the event-driven `GetMessageW` loop.
 pub fn run_app(initial_path: Option<PathBuf>) -> WinResult<()> {
-    let _ole = init_ui_thread_platform();
+    let _com = init_ui_thread_platform();
     let hwnd = create_main_window(true)?;
     init_controller_for_hwnd(hwnd)?;
 
     if let Some(path) = initial_path {
         with_app(|app| app.open_path(&path));
+    } else {
+        with_app(|app| {
+            if app.config.general.reopen_last_on_start
+                && let Some(last) = app.config.files.recent_files.first().cloned()
+            {
+                let p = PathBuf::from(last);
+                if p.exists() {
+                    app.open_path(&p);
+                }
+            }
+        });
     }
 
-    // Pure event-driven blocking `GetMessageW` loop (0% idle CPU).
     let mut msg = MSG::default();
     loop {
-        // SAFETY: Standard Win32 message retrieval on UI thread.
+        // SAFETY: Event-driven blocking Win32 message retrieval (0% idle CPU).
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 <= 0 {
             break;
@@ -104,7 +124,7 @@ struct FlipBenchStats {
 /// Automated Phase 4 hardware + Direct2D self-verification benchmark (writes report to `out_file`).
 pub fn run_self_verify(bench_dir: &Path, archive_path: &Path, out_file: &Path) -> WinResult<()> {
     let t_start = Instant::now();
-    let _ole = init_ui_thread_platform();
+    let _com = init_ui_thread_platform();
     let hwnd = create_main_window(false)?;
     init_controller_for_hwnd(hwnd)?;
     with_app(AppController::paint);
@@ -329,7 +349,6 @@ fn drain_messages_briefly(dur: Duration) {
     let end = Instant::now() + dur;
     let mut msg = MSG::default();
     while Instant::now() < end {
-        // SAFETY: Non-blocking message pump used strictly inside self-verify benchmark.
         let has = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() };
         if has {
             unsafe {
@@ -404,7 +423,6 @@ fn create_main_window(visible: bool) -> WinResult<HWND> {
             (&raw const dark).cast(),
             std::mem::size_of::<i32>() as u32,
         );
-        // Subtle 1px frame extension restores native DWM drop shadow on frameless windows.
         let margins = MARGINS {
             cxLeftWidth: 0,
             cxRightWidth: 0,
@@ -422,7 +440,6 @@ fn create_main_window(visible: bool) -> WinResult<HWND> {
 }
 
 fn init_controller_for_hwnd(hwnd: HWND) -> WinResult<()> {
-    // SAFETY: Querying monitor DPI for newly created HWND.
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
     let ctrl = AppController::new(hwnd, dpi)?;
     APP_STATE.with(|slot| {
@@ -451,7 +468,6 @@ fn with_app<R>(f: impl FnOnce(&mut AppController) -> R) -> Option<R> {
 }
 
 fn is_key_down(vk: u16) -> bool {
-    // SAFETY: Standard Win32 modifier key state check.
     unsafe { (GetKeyState(i32::from(vk)) & (1i16 << 15)) != 0 }
 }
 
@@ -482,31 +498,32 @@ unsafe fn forward_settings_msg(
         }
         WM_LBUTTONDOWN => {
             let (x, y) = unpack_xy(lparam);
-            with_app(|app| app.handle_settings_click(x, y));
+            let close_h = with_app(|app| app.handle_settings_click(x, y)).flatten();
+            if let Some(h) = close_h {
+                let _ok = unsafe { DestroyWindow(h) };
+            }
             Some(LRESULT(0))
         }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            // SAFETY: Querying current DPI for settings HWND.
             let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
             with_app(|app| {
                 if let Some(win) = &mut app.settings_win {
-                    win.on_resize(w, h, dpi);
+                    win.on_resize(&app.gfx, w, h, dpi);
                     win.paint(&app.config, &app.fmts);
                 }
             });
             Some(LRESULT(0))
         }
         WM_CLOSE | WM_KEYDOWN if msg == WM_CLOSE || wparam.0 == VK_ESCAPE.0 as usize => {
-            let close_hwnd = with_app(|app| {
+            let close_h = with_app(|app| {
                 app.settings_win
                     .take()
                     .map(|win| win.release_target_for_close(&app.gfx))
             })
             .flatten();
-            if let Some(h) = close_hwnd {
-                // SAFETY: Destroying owned settings window outside `APP_STATE` borrow.
+            if let Some(h) = close_h {
                 let _ok = unsafe { DestroyWindow(h) };
             }
             Some(LRESULT(0))
@@ -521,7 +538,6 @@ unsafe fn forward_settings_msg(
 
 fn paint_settings_window(hwnd: HWND) -> Option<LRESULT> {
     let mut ps = PAINTSTRUCT::default();
-    // SAFETY: Paint bracket for owned settings window.
     unsafe {
         let _hdc = BeginPaint(hwnd, &mut ps);
         let _e = EndPaint(hwnd, &ps);
@@ -541,7 +557,8 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+        WM_NCCALCSIZE if wparam.0 != 0 => handle_nccalcsize(hwnd, lparam),
+        WM_GETMINMAXINFO => handle_get_minmaxinfo(hwnd, lparam),
         WM_ERASEBKGND => LRESULT(1),
         WM_NCHITTEST => handle_nc_hittest(hwnd, lparam),
         WM_PAINT => handle_paint_msg(hwnd),
@@ -549,6 +566,14 @@ unsafe extern "system" fn main_wnd_proc(
         WM_DPICHANGED => handle_dpi_changed_msg(hwnd, wparam, lparam),
         WM_APP_DECODE_READY => {
             with_app(AppController::on_decode_ready);
+            LRESULT(0)
+        }
+        WM_APP_TOGGLE_FULLSCREEN => {
+            with_app(AppController::apply_fullscreen_toggle_now);
+            LRESULT(0)
+        }
+        WM_APP_SYNC_TOPMOST => {
+            with_app(|app| app.apply_always_on_top_now());
             LRESULT(0)
         }
         WM_TIMER => {
@@ -559,32 +584,65 @@ unsafe extern "system" fn main_wnd_proc(
             handle_drop_files(HDROP(wparam.0 as *mut core::ffi::c_void));
             LRESULT(0)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN
-        | WM_RBUTTONUP | WM_MOUSEWHEEL => handle_pointer_msg(hwnd, msg, wparam, lparam),
-        WM_KEYDOWN => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN
+        | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEWHEEL => {
+            handle_pointer_msg(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
             handle_key_down(hwnd, wparam.0 as u16);
             LRESULT(0)
         }
         WM_CLOSE => {
-            // SAFETY: Clean window destruction triggers WM_DESTROY -> PostQuitMessage.
             let _d = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
         WM_DESTROY => {
-            // SAFETY: Exiting `GetMessageW` loop cleanly.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        _ => {
-            // SAFETY: Unhandled messages delegated to Windows default procedure.
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Insets a maximized frameless window cleanly to the monitor work area so edges & top-right
+/// caption buttons are never clipped by Windows' 8px invisible sizing frame overhang.
+fn handle_nccalcsize(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let is_fullscreen = IS_FULLSCREEN_FLAG.load(Ordering::Relaxed);
+    // SAFETY: Checking maximized state and adjusting `NCCALCSIZE_PARAMS.rgrc[0]` when zoomed.
+    unsafe {
+        if !is_fullscreen && IsZoomed(hwnd).as_bool() {
+            let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+            if !params.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..MONITORINFO::default()
+                };
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    (*params).rgrc[0] = mi.rcWork;
+                }
+            }
         }
     }
+    LRESULT(0)
+}
+
+fn handle_get_minmaxinfo(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let ptr = lparam.0 as *mut MINMAXINFO;
+    if !ptr.is_null() {
+        // SAFETY: Querying DPI and writing minimum track dimensions to OS-provided `MINMAXINFO`.
+        unsafe {
+            let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+            let scale = dpi / 96.0;
+            (*ptr).ptMinTrackSize.x = (MIN_WIN_W_DIP * scale).round() as i32;
+            (*ptr).ptMinTrackSize.y = (MIN_WIN_H_DIP * scale).round() as i32;
+        }
+    }
+    LRESULT(0)
 }
 
 fn handle_paint_msg(hwnd: HWND) -> LRESULT {
     let mut ps = PAINTSTRUCT::default();
-    // SAFETY: Validating paint region then rendering via Direct2D Flip SwapChain.
     unsafe {
         let _hdc = BeginPaint(hwnd, &mut ps);
         let _e = EndPaint(hwnd, &ps);
@@ -597,12 +655,9 @@ fn handle_size_msg(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let w = (lparam.0 & 0xFFFF) as u32;
     let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
     if w > 0 && h > 0 {
-        // SAFETY: Querying DPI for resized window.
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
         with_app(|app| {
-            let _r = app.target.resize(w, h, dpi);
-            app.viewport.set_viewport_size(w as f32, h as f32);
-            app.strip_layout.set_strip_width((w as f32).min(1100.0));
+            app.sync_surface_size(w, h, dpi);
             app.paint();
         });
     }
@@ -613,7 +668,6 @@ fn handle_dpi_changed_msg(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT
     let new_dpi = (wparam.0 & 0xFFFF) as u32 as f32;
     let suggested = lparam.0 as *const RECT;
     if !suggested.is_null() {
-        // SAFETY: `lparam` points to Windows' suggested DPI-scaled window rect.
         let rc = unsafe { *suggested };
         let _pos = unsafe {
             SetWindowPos(
@@ -628,9 +682,8 @@ fn handle_dpi_changed_msg(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT
         };
     }
     with_app(|app| {
-        let (w, h) = crate::graphics::client_size_px(hwnd);
-        let _r = app.target.resize(w, h, new_dpi);
-        app.viewport.set_viewport_size(w as f32, h as f32);
+        let (w, h) = crate::graphics::client_size_px_raw(hwnd);
+        app.sync_surface_size(w, h, new_dpi);
         app.invalidate();
     });
     LRESULT(0)
@@ -642,6 +695,9 @@ fn handle_pointer_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
         WM_LBUTTONDOWN => handle_lbutton_down(hwnd, unpack_xy(lparam)),
         WM_LBUTTONUP => handle_lbutton_up(),
         WM_LBUTTONDBLCLK => handle_lbutton_dblclk(hwnd, unpack_xy(lparam)),
+        WM_MBUTTONDOWN => {
+            with_app(AppController::handle_middle_click);
+        }
         WM_RBUTTONDOWN => {
             with_app(|app| {
                 app.rmb_down = true;
@@ -649,12 +705,14 @@ fn handle_pointer_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
             });
         }
         WM_RBUTTONUP => {
+            let (x_px, y_px) = unpack_xy(lparam);
             with_app(|app| {
                 let show_menu = app.rmb_down && !app.rmb_used_for_zoom;
                 app.rmb_down = false;
                 app.rmb_used_for_zoom = false;
                 if show_menu {
-                    app.show_right_click_menu();
+                    let scale = app.target.dpi / 96.0;
+                    app.open_dark_context_menu(x_px / scale, y_px / scale);
                 }
             });
         }
@@ -667,14 +725,12 @@ fn handle_pointer_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> L
 fn handle_nc_hittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let (sx, sy) = unpack_xy(lparam);
     let mut rc = RECT::default();
-    // SAFETY: Querying window screen bounds for custom frameless resize border hit-testing.
     let _ok = unsafe { GetWindowRect(hwnd, &mut rc) };
     let zoomed = unsafe { IsZoomed(hwnd).as_bool() };
-    let fullscreen = with_app(|a| a.is_fullscreen).unwrap_or(false);
+    let fullscreen = IS_FULLSCREEN_FLAG.load(Ordering::Relaxed);
 
     if !zoomed && !fullscreen {
-        let px = sx as i32;
-        let py = sy as i32;
+        let (px, py) = (sx as i32, sy as i32);
         let left = px < rc.left + RESIZE_BORDER_PX;
         let right = px >= rc.right - RESIZE_BORDER_PX;
         let top = py < rc.top + RESIZE_BORDER_PX;
@@ -709,15 +765,15 @@ fn handle_nc_hittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         x: sx as i32,
         y: sy as i32,
     };
-    // SAFETY: Converting screen coordinates to client coordinates for titlebar drag test.
     let _ok = unsafe { ScreenToClient(hwnd, &mut pt) };
     let is_title_drag = with_app(|app| {
+        if app.context_menu.is_some() {
+            return false;
+        }
         let scale = app.target.dpi / 96.0;
-        let x_dip = pt.x as f32 / scale;
-        let y_dip = pt.y as f32 / scale;
-        app.last_layout
-            .as_ref()
-            .is_some_and(|l| l.hit_test(x_dip, y_dip) == HitTarget::TitleDrag)
+        app.last_layout.as_ref().is_some_and(|l| {
+            l.hit_test(pt.x as f32 / scale, pt.y as f32 / scale) == HitTarget::TitleDrag
+        })
     })
     .unwrap_or(false);
 
@@ -730,7 +786,6 @@ fn handle_nc_hittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
 
 fn handle_drop_files(hdrop: HDROP) {
     let mut buf = vec![0u16; 4096];
-    // SAFETY: Querying first dropped file path and releasing Win32 HDROP handle.
     let len = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf)) };
     unsafe { DragFinish(hdrop) };
     if len == 0 {
@@ -743,9 +798,16 @@ fn handle_drop_files(hdrop: HDROP) {
 fn handle_mouse_move((x_px, y_px): (f32, f32)) {
     with_app(|app| {
         let scale = app.target.dpi / 96.0;
-        let x_dip = x_px / scale;
-        let y_dip = y_px / scale;
+        let (x_dip, y_dip) = (x_px / scale, y_px / scale);
         app.cursor_dip = (x_dip, y_dip);
+
+        let (win_w, win_h) = app.target.size_dip();
+        if let Some(menu) = &mut app.context_menu {
+            if menu.on_mouse_move(x_dip, y_dip, win_w, win_h) {
+                app.invalidate();
+            }
+            return;
+        }
 
         if app.scrubbing {
             app.scrub_to_x(x_dip);
@@ -775,29 +837,39 @@ fn handle_lbutton_down(hwnd: HWND, (x_px, y_px): (f32, f32)) {
     let alt = is_key_down(VK_MENU.0);
     with_app(|app| {
         let scale = app.target.dpi / 96.0;
-        let x_dip = x_px / scale;
-        let y_dip = y_px / scale;
+        let (x_dip, y_dip) = (x_px / scale, y_px / scale);
+
+        if let Some(menu) = app.context_menu.take() {
+            if menu.contains(x_dip, y_dip) {
+                if let Some(cmd) = menu.on_click(x_dip, y_dip) {
+                    app.handle_menu_command(cmd);
+                } else {
+                    // Clicked on submenu parent or disabled item -> keep menu visible.
+                    app.context_menu = Some(menu);
+                }
+            }
+            app.invalidate();
+            return;
+        }
+
         let hit = app
             .last_layout
             .as_ref()
             .map_or(HitTarget::None, |l| l.hit_test(x_dip, y_dip));
         if hit != HitTarget::None && hit != HitTarget::TitleDrag {
             if hit == HitTarget::PillScrubBar {
-                // SAFETY: Capturing mouse during scrub bar drag.
                 unsafe { SetCapture(hwnd) };
             }
             app.handle_hit_click(hit, x_dip);
             return;
         }
         if app.viewport.on_mouse_down(x_px, y_px, alt) {
-            // SAFETY: Capturing mouse during canvas pan drag.
             unsafe { SetCapture(hwnd) };
         }
     });
 }
 
 fn handle_lbutton_up() {
-    // SAFETY: Releasing mouse capture on button release.
     let _ok = unsafe { ReleaseCapture() };
     with_app(|app| {
         app.scrubbing = false;
@@ -807,6 +879,10 @@ fn handle_lbutton_up() {
 
 fn handle_lbutton_dblclk(hwnd: HWND, (x_px, y_px): (f32, f32)) {
     with_app(|app| {
+        if app.context_menu.take().is_some() {
+            app.invalidate();
+            return;
+        }
         if app.source.is_none() {
             if let Some(path) = pick_open_file(hwnd) {
                 app.open_path(&path);
@@ -836,11 +912,11 @@ fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         x: sx as i32,
         y: sy as i32,
     };
-    // SAFETY: Converting wheel screen cursor coordinates to client physical pixels.
     let _ok = unsafe { ScreenToClient(hwnd, &mut pt) };
     let ctrl = is_key_down(VK_CONTROL.0);
 
     with_app(|app| {
+        app.context_menu = None;
         let zoom_mod = ctrl || app.rmb_down;
         if app.rmb_down {
             app.rmb_used_for_zoom = true;
@@ -874,26 +950,73 @@ fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
 
 fn handle_key_down(hwnd: HWND, vk: u16) {
     let ctrl = is_key_down(VK_CONTROL.0);
+    let shift = is_key_down(VK_SHIFT.0);
+    let alt = is_key_down(VK_MENU.0);
+
     if vk == VK_F5.0 {
         let close_hwnd = with_app(AppController::toggle_settings_window).flatten();
         if let Some(h) = close_hwnd {
-            // SAFETY: Destroying settings HWND cleanly outside `APP_STATE` borrow.
             let _d = unsafe { DestroyWindow(h) };
         }
         return;
     }
+
     with_app(|app| {
-        if ctrl && vk == b'O' as u16 {
-            if let Some(p) = pick_open_file(hwnd) {
-                app.open_path(&p);
-            }
+        if vk == VK_ESCAPE.0 && app.context_menu.take().is_some() {
+            app.invalidate();
+            return;
+        }
+        if dispatch_modifier_key(app, hwnd, vk, ctrl, shift, alt) {
             return;
         }
         if dispatch_nav_or_view_key(app, vk) {
             return;
         }
-        dispatch_zoom_or_tool_key(app, vk);
+        dispatch_zoom_or_tool_key(app, vk, shift);
     });
+}
+
+fn dispatch_modifier_key(
+    app: &mut AppController,
+    hwnd: HWND,
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+) -> bool {
+    if ctrl {
+        match vk {
+            k if k == b'O' as u16 => {
+                if let Some(p) = pick_open_file(hwnd) {
+                    app.open_path(&p);
+                }
+            }
+            k if k == b'C' as u16 => {
+                let cmd = if shift {
+                    MenuCommand::CopyPath
+                } else {
+                    MenuCommand::CopyImage
+                };
+                app.handle_menu_command(cmd);
+            }
+            k if k == b'V' as u16 => app.handle_menu_command(MenuCommand::PasteImage),
+            k if k == b'A' as u16 => app.handle_menu_command(MenuCommand::ToggleAlwaysOnTop),
+            k if k == b'E' as u16 => app.handle_menu_command(MenuCommand::OpenExternal),
+            k if k == VK_RETURN.0 => app.handle_menu_command(MenuCommand::RevealInExplorer),
+            _ => return false,
+        }
+        return true;
+    }
+    if alt {
+        match vk {
+            k if k == b'H' as u16 => app.handle_menu_command(MenuCommand::ToggleHdr),
+            k if k == b'W' as u16 => app.handle_menu_command(MenuCommand::ToggleSlideshow),
+            k if k == b'B' as u16 => app.handle_menu_command(MenuCommand::ToggleBookmark),
+            _ => return false,
+        }
+        return true;
+    }
+    false
 }
 
 fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16) -> bool {
@@ -914,21 +1037,25 @@ fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16) -> bool {
             cover_alone: app.config.view.double_page_cover_alone,
         }),
         k if k == b'5' as u16 => app.set_view_mode(ViewMode::Strip),
-        k if k == VK_RETURN.0 => app.toggle_fullscreen(),
+        k if k == VK_RETURN.0 => {
+            app.apply_viewport_action(swiftview_core::viewport::ViewportAction::ToggleFullscreen)
+        }
         k if k == VK_ESCAPE.0 => {
             if app.is_fullscreen {
-                app.toggle_fullscreen();
-            } else {
-                // SAFETY: Closing application on Esc when not fullscreen.
+                app.apply_viewport_action(
+                    swiftview_core::viewport::ViewportAction::ToggleFullscreen,
+                );
+            } else if app.config.general.esc_to_exit {
                 unsafe { PostQuitMessage(0) };
             }
         }
+        k if k == b'X' as u16 => unsafe { PostQuitMessage(0) },
         _ => return false,
     }
     true
 }
 
-fn dispatch_zoom_or_tool_key(app: &mut AppController, vk: u16) {
+fn dispatch_zoom_or_tool_key(app: &mut AppController, vk: u16, shift: bool) {
     let now = app.now_ms();
     match vk {
         k if k == VK_OEM_PLUS.0 || k == 0x6B => {
@@ -947,10 +1074,16 @@ fn dispatch_zoom_or_tool_key(app: &mut AppController, vk: u16) {
             app.viewport.set_zoom_mode(ZoomMode::FitWindow, now);
             app.invalidate();
         }
-        k if k == VK_TAB.0 => {
-            app.show_exif = !app.show_exif;
-            app.invalidate();
-        }
+        k if k == b'L' as u16 => app.handle_menu_command(MenuCommand::ZoomToggleLock),
+        k if k == b'R' as u16 => app.handle_menu_command(if shift {
+            MenuCommand::RotateCcw
+        } else {
+            MenuCommand::RotateCw
+        }),
+        k if k == b'H' as u16 => app.handle_menu_command(MenuCommand::FlipH),
+        k if k == b'V' as u16 => app.handle_menu_command(MenuCommand::FlipV),
+        k if k == VK_TAB.0 => app.handle_menu_command(MenuCommand::ToggleExif),
+        k if k == VK_INSERT.0 => app.handle_menu_command(MenuCommand::QuickCopyFirst),
         k if k == VK_DELETE.0 => app.delete_current_to_recycle_bin(),
         _ => {}
     }

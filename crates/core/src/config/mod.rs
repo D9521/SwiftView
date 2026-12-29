@@ -11,7 +11,7 @@ pub const DEFAULT_CACHE_BUDGET_MB: u32 = 512;
 pub const MIN_CACHE_BUDGET_MB: u32 = 64;
 pub const MAX_CACHE_BUDGET_MB: u32 = 4096;
 pub const MAX_RECENT_FILES: usize = 10;
-pub const MAX_COPY_FOLDERS: usize = 6;
+pub const MAX_COPY_FOLDERS: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -31,6 +31,16 @@ pub enum DoubleClickAction {
     #[default]
     ToggleFit100,
     ToggleFullscreen,
+    CloseWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MiddleClickAction {
+    #[default]
+    ToggleFullscreen,
+    FitWindow,
+    Original100,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -70,26 +80,93 @@ pub enum DefaultZoomPreset {
     #[default]
     FitWindow,
     FitWidth,
+    FitHeight,
     Original100,
     RememberLast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultViewPreset {
+    #[default]
+    Single,
+    DoubleRtl,
+    DoubleLtr,
+    Strip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    #[default]
+    NaturalName,
+    NameDesc,
+    ModifiedDesc,
+    SizeDesc,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PillScale {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl PillScale {
+    #[must_use]
+    pub const fn scale_factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.88,
+            Self::Standard => 1.0,
+            Self::Large => 1.18,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub esc_to_exit: bool,
+    pub confirm_delete: bool,
+    pub always_on_top: bool,
+    pub reopen_last_on_start: bool,
+    pub sort_order: SortOrder,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            esc_to_exit: true,
+            confirm_delete: false,
+            always_on_top: false,
+            reopen_last_on_start: false,
+            sort_order: SortOrder::NaturalName,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MouseConfig {
     pub double_click_action: DoubleClickAction,
+    pub middle_click_action: MiddleClickAction,
     pub wheel_behavior: WheelBehavior,
     pub edge_turn_debounce: EdgeTurnDebounce,
     pub wheel_scroll_step_px: u32,
+    pub invert_wheel_turn: bool,
 }
 
 impl Default for MouseConfig {
     fn default() -> Self {
         Self {
             double_click_action: DoubleClickAction::ToggleFit100,
+            middle_click_action: MiddleClickAction::ToggleFullscreen,
             wheel_behavior: WheelBehavior::SmartScrollAndTurn,
             edge_turn_debounce: EdgeTurnDebounce::Fast60ms,
             wheel_scroll_step_px: 120,
+            invert_wheel_turn: false,
         }
     }
 }
@@ -99,10 +176,15 @@ impl Default for MouseConfig {
 pub struct ViewConfig {
     pub default_zoom: DefaultZoomPreset,
     pub last_zoom_preset: DefaultZoomPreset,
+    pub default_view_mode: DefaultViewPreset,
     pub double_page_rtl: bool,
     pub double_page_cover_alone: bool,
+    pub double_page_detect_wide: bool,
     pub pin_top_bar: bool,
     pub pin_bottom_bar: bool,
+    pub pill_scale: PillScale,
+    pub show_title_details: bool,
+    pub show_alpha_checkerboard: bool,
     pub canvas_bg_rgb: [u8; 3],
     pub bookmarks: Vec<String>,
 }
@@ -112,10 +194,15 @@ impl Default for ViewConfig {
         Self {
             default_zoom: DefaultZoomPreset::FitWindow,
             last_zoom_preset: DefaultZoomPreset::FitWindow,
+            default_view_mode: DefaultViewPreset::Single,
             double_page_rtl: true,
             double_page_cover_alone: true,
-            pin_top_bar: false,
-            pin_bottom_bar: false,
+            double_page_detect_wide: true,
+            pin_top_bar: true,
+            pin_bottom_bar: true,
+            pill_scale: PillScale::Standard,
+            show_title_details: true,
+            show_alpha_checkerboard: false,
             canvas_bg_rgb: [0x1E, 0x1E, 0x1E],
             bookmarks: Vec::new(),
         }
@@ -128,6 +215,7 @@ pub struct PerformanceConfig {
     pub enable_icc: bool,
     pub enable_hdr: bool,
     pub high_quality_scaling: bool,
+    pub auto_rotate_exif: bool,
     pub cache_budget_mb: u32,
     pub preload_before: usize,
     pub preload_after: usize,
@@ -139,6 +227,7 @@ impl Default for PerformanceConfig {
             enable_icc: true,
             enable_hdr: false,
             high_quality_scaling: true,
+            auto_rotate_exif: true,
             cache_budget_mb: DEFAULT_CACHE_BUDGET_MB,
             preload_before: 2,
             preload_after: 3,
@@ -171,6 +260,7 @@ impl Default for FileConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppConfig {
+    pub general: GeneralConfig,
     pub mouse: MouseConfig,
     pub view: ViewConfig,
     pub performance: PerformanceConfig,
@@ -301,14 +391,16 @@ mod tests {
         let cfg_path = dir.join("config.toml");
 
         let mut cfg = AppConfig::default();
+        cfg.general.always_on_top = true;
+        cfg.general.confirm_delete = true;
         cfg.mouse.wheel_scroll_step_px = 180;
         cfg.performance.cache_budget_mb = 256;
         cfg.performance.enable_hdr = true;
-        cfg.view.pin_bottom_bar = true;
+        cfg.view.pin_bottom_bar = false;
+        cfg.view.pill_scale = PillScale::Large;
         cfg.push_recent("C:\\圖片\\測試 01.png");
 
         cfg.save_to(&cfg_path).unwrap();
-        // Second save hits dirty-check cleanly without error.
         cfg.save_to(&cfg_path).unwrap();
 
         let loaded = AppConfig::load_from(&cfg_path).unwrap();

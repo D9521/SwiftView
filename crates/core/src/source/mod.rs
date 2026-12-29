@@ -23,6 +23,53 @@ pub enum SourceKind {
     Zip,
     SevenZ,
     Rar,
+    Memory,
+}
+
+/// Single in-memory image source (used for clipboard paste `Ctrl+V`).
+pub struct MemorySource {
+    container_path: PathBuf,
+    entries: Vec<ImageEntry>,
+    bytes: Vec<u8>,
+}
+
+impl MemorySource {
+    #[must_use]
+    pub fn new(display_name: String, extension: String, bytes: Vec<u8>) -> Self {
+        let byte_size = bytes.len() as u64;
+        Self {
+            container_path: PathBuf::from(&display_name),
+            entries: vec![ImageEntry {
+                index: 0,
+                display_name,
+                location: "clipboard".to_owned(),
+                extension,
+                byte_size,
+            }],
+            bytes,
+        }
+    }
+}
+
+impl ImageSource for MemorySource {
+    fn kind(&self) -> SourceKind {
+        SourceKind::Memory
+    }
+
+    fn container_path(&self) -> &Path {
+        &self.container_path
+    }
+
+    fn entries(&self) -> &[ImageEntry] {
+        &self.entries
+    }
+
+    fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
+        if index != 0 {
+            return Err(SourceError::IndexOutOfRange { index, len: 1 });
+        }
+        Ok(self.bytes.clone())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,17 +125,28 @@ pub trait ImageSource: Send + Sync {
     }
 }
 
+use crate::config::SortOrder;
+
 /// Opens a folder, image file (scanning sibling images), or supported archive.
 pub fn open_source(
     path: &Path,
     allow_archives: bool,
+) -> Result<(Box<dyn ImageSource>, usize), SourceError> {
+    open_source_sorted(path, allow_archives, SortOrder::NaturalName)
+}
+
+/// Opens a folder, image file, or archive applying `sort_order` to folder listings.
+pub fn open_source_sorted(
+    path: &Path,
+    allow_archives: bool,
+    sort_order: SortOrder,
 ) -> Result<(Box<dyn ImageSource>, usize), SourceError> {
     if !path.exists() {
         return Err(SourceError::NotFound(path.to_path_buf()));
     }
 
     if path.is_dir() {
-        let (src, idx) = FolderSource::open_dir(path, None)?;
+        let (src, idx) = FolderSource::open_dir_sorted(path, None, sort_order)?;
         return Ok((Box::new(src), idx));
     }
 
@@ -102,7 +160,7 @@ pub fn open_source(
     let Some(parent) = path.parent() else {
         return Err(SourceError::Unsupported(path.to_path_buf()));
     };
-    let (src, idx) = FolderSource::open_dir(parent, Some(path))?;
+    let (src, idx) = FolderSource::open_dir_sorted(parent, Some(path), sort_order)?;
     Ok((Box::new(src), idx))
 }
 

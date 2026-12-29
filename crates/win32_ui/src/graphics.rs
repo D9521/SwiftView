@@ -295,7 +295,13 @@ impl WindowSwapTarget {
         (self.width_px as f32 / scale, self.height_px as f32 / scale)
     }
 
-    pub fn resize(&mut self, width_px: u32, height_px: u32, dpi: f32) -> WinResult<()> {
+    pub fn resize(
+        &mut self,
+        gfx: &GraphicsContext,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+    ) -> WinResult<()> {
         let w = width_px.max(1);
         let h = height_px.max(1);
         let safe_dpi = dpi.max(96.0);
@@ -303,10 +309,11 @@ impl WindowSwapTarget {
             return Ok(());
         }
 
-        // Release all references to swap chain buffers before `ResizeBuffers`.
+        // Release all references to swap chain buffers and flush deferred GPU work before `ResizeBuffers`.
         // SAFETY: Detaching target before releasing `ID2D1Bitmap1`.
         unsafe { self.dc.SetTarget(None) };
         self.back_buffer = None;
+        gfx.flush_deferred_releases();
 
         let format = if self.is_hdr {
             DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -314,13 +321,13 @@ impl WindowSwapTarget {
             DXGI_FORMAT_B8G8R8A8_UNORM
         };
 
-        // SAFETY: All outstanding backbuffer COM references have been released above.
+        // SAFETY: All outstanding backbuffer COM references have been released and flushed above.
         unsafe {
             self.swap_chain.ResizeBuffers(
                 0,
                 w,
                 h,
-                DXGI_FORMAT::default(),
+                format,
                 windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
             )?;
         }
@@ -375,11 +382,17 @@ impl Drop for WindowSwapTarget {
 }
 
 #[must_use]
-pub fn client_size_px(hwnd: HWND) -> (u32, u32) {
+pub fn client_size_px_raw(hwnd: HWND) -> (u32, u32) {
     let mut rc = RECT::default();
     // SAFETY: Standard Win32 client rect query.
     let _ok = unsafe { GetClientRect(hwnd, &mut rc) };
-    let w = (rc.right - rc.left).max(1) as u32;
-    let h = (rc.bottom - rc.top).max(1) as u32;
+    let w = (rc.right - rc.left).max(0) as u32;
+    let h = (rc.bottom - rc.top).max(0) as u32;
     (w, h)
+}
+
+#[must_use]
+pub fn client_size_px(hwnd: HWND) -> (u32, u32) {
+    let (w, h) = client_size_px_raw(hwnd);
+    (w.max(1), h.max(1))
 }

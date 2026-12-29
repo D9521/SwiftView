@@ -1,5 +1,5 @@
 //! Native Win32 menus, COM `IFileOpenDialog`, COM `IFileOperation` (Recycle Bin),
-//! Explorer reveal (`CommandExt::raw_arg`), and clipboard helpers. Zero `rfd`.
+//! real `CF_DIB` clipboard copy/paste, wallpaper setter, and external app launcher.
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -8,26 +8,35 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use swiftview_core::config::AppConfig;
+use swiftview_core::decoder::{DecodedFrame, PixelFormat};
 use swiftview_core::viewport::ViewMode;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_RECYCLEONDELETE,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileOperation, IFileOpenDialog,
-    IFileOperation, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    DragQueryFileW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    FOFX_RECYCLEONDELETE, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileOperation,
+    HDROP, IFileOpenDialog, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+    SIGDN_FILESYSPATH, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDYES, MB_ICONQUESTION, MB_YESNO,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNORMAL, SystemParametersInfoW, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu,
 };
 use windows::core::{PCWSTR, w};
 
+const CF_DIB_ID: u32 = 8;
 const CF_UNICODETEXT_ID: u32 = 13;
+const CF_HDROP_ID: u32 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuCommand {
@@ -41,18 +50,34 @@ pub enum MenuCommand {
     ViewStrip = 1104,
     ZoomFitWindow = 1201,
     ZoomFitWidth = 1202,
+    ZoomFitHeight = 1205,
     ZoomOriginal100 = 1203,
     ZoomToggleLock = 1204,
     RotateCw = 1301,
     RotateCcw = 1302,
+    Rotate180 = 1306,
     FlipH = 1303,
     FlipV = 1304,
+    ResetTransform = 1307,
     ToggleExif = 1305,
+    ToggleThumbs = 1308,
+    ToggleHdr = 1309,
+    ToggleBookmark = 1310,
+    ToggleAlwaysOnTop = 1311,
     RevealInExplorer = 1401,
     CopyPath = 1402,
+    CopyImage = 1404,
+    PasteImage = 1405,
+    OpenExternal = 1406,
+    SetAsWallpaper = 1407,
+    QuickCopyFirst = 1408,
     MoveToRecycleBin = 1403,
     ToggleSlideshow = 1501,
     AddCopyFolder = 1600,
+    SortNatural = 1701,
+    SortNameDesc = 1702,
+    SortModifiedDesc = 1703,
+    SortSizeDesc = 1704,
     RecentBase = 2000,
     CopyToBase = 3000,
     BookmarkBase = 4000,
@@ -64,6 +89,11 @@ pub enum MenuSelection {
     OpenRecent(usize),
     CopyToFolder(usize),
     OpenBookmark(usize),
+}
+
+pub enum ClipboardContent {
+    FilePath(PathBuf),
+    BmpBytes(Vec<u8>),
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -121,7 +151,24 @@ pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
     }
 }
 
-/// Safely moves a file to the Windows Recycle Bin using COM `IFileOperation` (never permanent delete).
+/// Prompts the user before moving a file to Recycle Bin when `confirm_delete` is enabled.
+#[must_use]
+pub fn confirm_recycle_dialog(owner: HWND, display_name: &str) -> bool {
+    let text = format!("確定要將「{display_name}」移至 Windows 資源回收筒嗎？");
+    let wide_text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Standard Win32 confirmation MessageBoxW owned by `owner`.
+    let res = unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(wide_text.as_ptr()),
+            w!("確認移至資源回收筒"),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    res == IDYES
+}
+
+/// Safely moves a file to the Windows Recycle Bin using COM `IFileOperation`.
 pub fn move_to_recycle_bin(path: &Path) -> Result<(), String> {
     let wide = to_wide_null(path.as_os_str());
     // SAFETY: COM `IFileOperation` with `FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE` on STA UI thread.
@@ -147,12 +194,43 @@ pub fn reveal_in_explorer(path: &Path) {
     let _child = Command::new("explorer.exe").raw_arg(arg).spawn();
 }
 
-/// Opens a folder in Windows Explorer (e.g., config directory).
+/// Opens a folder in Windows Explorer.
 pub fn open_dir_in_explorer(dir: &Path) {
     let _child = Command::new("explorer.exe").arg(dir).spawn();
 }
 
-/// Copies UTF-16 text (e.g., current file path) to the Windows clipboard.
+/// Launches the Windows default application / editor for `path`.
+pub fn open_with_external(hwnd: HWND, path: &Path) {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: Standard Win32 `ShellExecuteW` open verb on a filesystem path.
+    let _h = unsafe {
+        ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+}
+
+/// Sets a filesystem image as the Windows desktop wallpaper.
+pub fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
+    let wide = to_wide_null(path.as_os_str());
+    // SAFETY: `SystemParametersInfoW(SPI_SETDESKWALLPAPER)` takes a NUL-terminated UTF-16 path.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_ptr().cast_mut().cast()),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+        .map_err(|e| format!("設定桌布失敗：{e}"))
+    }
+}
+
+/// Copies UTF-16 text to the Windows clipboard.
 pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = utf16.len().saturating_mul(2);
@@ -171,14 +249,131 @@ pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
             std::ptr::copy_nonoverlapping(utf16.as_ptr().cast::<u8>(), ptr.cast::<u8>(), byte_len);
             let _u = GlobalUnlock(hmem);
         }
-        let ok = SetClipboardData(
-            CF_UNICODETEXT_ID,
-            Some(windows::Win32::Foundation::HANDLE(hmem.0)),
-        )
-        .is_ok();
+        let ok = SetClipboardData(CF_UNICODETEXT_ID, Some(HANDLE(hmem.0))).is_ok();
         let _c = CloseClipboard();
         ok
     }
+}
+
+/// Copies a decoded BGRA8 frame to the Windows clipboard as a standard 32-bit `CF_DIB`.
+pub fn copy_image_to_clipboard(owner: HWND, frame: &DecodedFrame) -> bool {
+    if frame.format != PixelFormat::Bgra8Premul || frame.width == 0 || frame.height == 0 {
+        return false;
+    }
+    let row_bytes = (frame.width as usize).saturating_mul(4);
+    let pixel_bytes = row_bytes.saturating_mul(frame.height as usize);
+    let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let total = hdr_size.saturating_add(pixel_bytes);
+
+    let bmi = BITMAPINFOHEADER {
+        biSize: hdr_size as u32,
+        biWidth: frame.width as i32,
+        biHeight: frame.height as i32, // bottom-up DIB for maximum app compatibility
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: pixel_bytes as u32,
+        ..BITMAPINFOHEADER::default()
+    };
+
+    // SAFETY: Allocating `CF_DIB` global memory and copying bottom-up scanlines cleanly.
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let _empty = EmptyClipboard();
+        let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) else {
+            let _c = CloseClipboard();
+            return false;
+        };
+        let ptr = GlobalLock(hmem).cast::<u8>();
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping((&raw const bmi).cast::<u8>(), ptr, hdr_size);
+            let dst_pixels = ptr.add(hdr_size);
+            for y in 0..frame.height as usize {
+                let src_row = (frame.height as usize - 1 - y).saturating_mul(row_bytes);
+                let dst_row = y.saturating_mul(row_bytes);
+                if let Some(slice) = frame.pixels.get(src_row..src_row + row_bytes) {
+                    std::ptr::copy_nonoverlapping(
+                        slice.as_ptr(),
+                        dst_pixels.add(dst_row),
+                        row_bytes,
+                    );
+                }
+            }
+            let _u = GlobalUnlock(hmem);
+        }
+        let ok = SetClipboardData(CF_DIB_ID, Some(HANDLE(hmem.0))).is_ok();
+        let _c = CloseClipboard();
+        ok
+    }
+}
+
+/// Reads either a copied file (`CF_HDROP`) or bitmap (`CF_DIB`) from the Windows clipboard.
+pub fn paste_from_clipboard(owner: HWND) -> Option<ClipboardContent> {
+    // SAFETY: Standard Win32 clipboard read guarded by OpenClipboard/CloseClipboard.
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return None;
+        }
+        let result = read_clipboard_drop().or_else(|| read_clipboard_dib());
+        let _c = CloseClipboard();
+        result
+    }
+}
+
+unsafe fn read_clipboard_drop() -> Option<ClipboardContent> {
+    // SAFETY: Caller holds clipboard open on UI thread.
+    let handle = unsafe { GetClipboardData(CF_HDROP_ID).ok()? };
+    let hdrop = HDROP(handle.0);
+    let mut buf = vec![0u16; 4096];
+    // SAFETY: Querying first file path from clipboard HDROP (do not call DragFinish on clipboard).
+    let len = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf)) };
+    if len == 0 {
+        return None;
+    }
+    Some(ClipboardContent::FilePath(PathBuf::from(
+        String::from_utf16_lossy(&buf[..len as usize]),
+    )))
+}
+
+unsafe fn read_clipboard_dib() -> Option<ClipboardContent> {
+    // SAFETY: Caller holds clipboard open; locking global DIB handle to copy bytes into BMP stream.
+    let handle = unsafe { GetClipboardData(CF_DIB_ID).ok()? };
+    let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hmem) };
+    if !(40..=128 * 1024 * 1024).contains(&size) {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(hmem) }.cast::<u8>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Valid locked global buffer of `size` bytes.
+    let dib = unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec();
+    // SAFETY: Unlocking clipboard global handle before leaving.
+    let _u = unsafe { GlobalUnlock(hmem) };
+
+    let bi_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]);
+    let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+    let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]);
+    let palette_bytes = if clr_used > 0 {
+        clr_used.saturating_mul(4)
+    } else if bit_count <= 8 {
+        (1u32 << bit_count).saturating_mul(4)
+    } else {
+        0
+    };
+    let pixel_offset = 14u32.saturating_add(bi_size).saturating_add(palette_bytes);
+    let file_size = 14u32.saturating_add(dib.len() as u32);
+
+    let mut bmp = Vec::with_capacity(file_size as usize);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&pixel_offset.to_le_bytes());
+    bmp.extend_from_slice(&dib);
+    Some(ClipboardContent::BmpBytes(bmp))
 }
 
 fn menu_item(cmd: MenuCommand, label: &str, checked: bool) -> (u32, String, bool, bool) {
@@ -189,17 +384,34 @@ fn sep_item() -> (u32, String, bool, bool) {
     (0, String::new(), false, true)
 }
 
-pub fn show_context_menu(
-    hwnd: HWND,
-    view_mode: ViewMode,
-    zoom_locked: bool,
-    has_fs_file: bool,
-) -> Option<MenuSelection> {
-    let del_label = if has_fs_file {
-        "移至資源回收筒 (Del)"
-    } else {
-        "移至資源回收筒（壓縮檔內停用）"
-    };
+pub fn show_file_menu(hwnd: HWND, cfg: &AppConfig) -> Option<MenuSelection> {
+    let mut items: Vec<(u32, String, bool, bool)> = vec![
+        menu_item(MenuCommand::OpenFile, "開啟檔案... (Ctrl+O)", false),
+        menu_item(MenuCommand::OpenFolder, "開啟資料夾...", false),
+        menu_item(MenuCommand::PasteImage, "從剪貼簿貼上影像 (Ctrl+V)", false),
+        sep_item(),
+    ];
+    for (i, recent) in cfg.files.recent_files.iter().take(6).enumerate() {
+        let short = Path::new(recent)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(recent);
+        items.push((
+            MenuCommand::RecentBase as u32 + i as u32,
+            format!("最近：{short}"),
+            false,
+            false,
+        ));
+    }
+    if !cfg.files.recent_files.is_empty() {
+        items.push(sep_item());
+    }
+    items.push(menu_item(MenuCommand::OpenSettings, "偏好設定 (F5)", false));
+    items.push(menu_item(MenuCommand::ExitApp, "結束 (Esc)", false));
+    run_popup_menu(hwnd, &items)
+}
+
+pub fn show_group_menu(hwnd: HWND, view_mode: ViewMode) -> Option<MenuSelection> {
     let items = vec![
         menu_item(
             MenuCommand::ViewSingle,
@@ -221,150 +433,35 @@ pub fn show_context_menu(
             "條漫連續捲動 (5)",
             matches!(view_mode, ViewMode::Strip),
         ),
-        sep_item(),
-        menu_item(MenuCommand::ZoomFitWindow, "符合視窗 (*)", false),
-        menu_item(MenuCommand::ZoomFitWidth, "符合寬度", false),
-        menu_item(MenuCommand::ZoomOriginal100, "100% 原圖 (0)", false),
-        menu_item(MenuCommand::ZoomToggleLock, "鎖定目前縮放", zoom_locked),
-        sep_item(),
-        menu_item(MenuCommand::RevealInExplorer, "開啟檔案所在位置", false),
-        menu_item(MenuCommand::CopyPath, "複製檔案路徑", false),
-        menu_item(MenuCommand::MoveToRecycleBin, del_label, false),
-        sep_item(),
-        menu_item(MenuCommand::OpenSettings, "偏好設定 (F5)", false),
-    ];
-    run_popup_menu(hwnd, &items)
-}
-
-pub fn show_file_menu(hwnd: HWND, cfg: &AppConfig) -> Option<MenuSelection> {
-    let mut items: Vec<(u32, String, bool, bool)> = vec![
-        (
-            MenuCommand::OpenFile as u32,
-            "開啟檔案... (Ctrl+O)".into(),
-            false,
-            false,
-        ),
-        (
-            MenuCommand::OpenFolder as u32,
-            "開啟資料夾...".into(),
-            false,
-            false,
-        ),
-        (0, String::new(), false, true),
-    ];
-    for (i, recent) in cfg.files.recent_files.iter().take(6).enumerate() {
-        let short = Path::new(recent)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(recent);
-        items.push((
-            MenuCommand::RecentBase as u32 + i as u32,
-            format!("最近：{short}"),
-            false,
-            false,
-        ));
-    }
-    if !cfg.files.recent_files.is_empty() {
-        items.push((0, String::new(), false, true));
-    }
-    items.push((
-        MenuCommand::OpenSettings as u32,
-        "偏好設定 (F5)".into(),
-        false,
-        false,
-    ));
-    items.push((
-        MenuCommand::ExitApp as u32,
-        "結束 (Esc)".into(),
-        false,
-        false,
-    ));
-    run_popup_menu(hwnd, &items)
-}
-
-pub fn show_group_menu(hwnd: HWND, view_mode: ViewMode) -> Option<MenuSelection> {
-    let items = vec![
-        (
-            MenuCommand::ViewSingle as u32,
-            "單頁檢視 (1)".into(),
-            matches!(view_mode, ViewMode::Single),
-            false,
-        ),
-        (
-            MenuCommand::ViewDoubleRtl as u32,
-            "日漫雙頁 RTL (2)".into(),
-            matches!(view_mode, ViewMode::DoubleRtl { .. }),
-            false,
-        ),
-        (
-            MenuCommand::ViewDoubleLtr as u32,
-            "雙頁 LTR (3)".into(),
-            matches!(view_mode, ViewMode::DoubleLtr { .. }),
-            false,
-        ),
-        (
-            MenuCommand::ViewStrip as u32,
-            "條漫連續捲動 (5)".into(),
-            matches!(view_mode, ViewMode::Strip),
-            false,
-        ),
     ];
     run_popup_menu(hwnd, &items)
 }
 
 pub fn show_zoom_menu(hwnd: HWND, zoom_locked: bool) -> Option<MenuSelection> {
     let items = vec![
-        (
-            MenuCommand::ZoomFitWindow as u32,
-            "符合視窗 (*)".into(),
-            false,
-            false,
-        ),
-        (
-            MenuCommand::ZoomFitWidth as u32,
-            "符合寬度".into(),
-            false,
-            false,
-        ),
-        (
-            MenuCommand::ZoomOriginal100 as u32,
-            "100% 原圖 (0)".into(),
-            false,
-            false,
-        ),
-        (0, String::new(), false, true),
-        (
-            MenuCommand::ZoomToggleLock as u32,
-            "鎖定縮放".into(),
-            zoom_locked,
-            false,
-        ),
+        menu_item(MenuCommand::ZoomFitWindow, "符合視窗 (*)", false),
+        menu_item(MenuCommand::ZoomFitWidth, "符合寬度", false),
+        menu_item(MenuCommand::ZoomFitHeight, "符合高度", false),
+        menu_item(MenuCommand::ZoomOriginal100, "100% 原圖 (0)", false),
+        sep_item(),
+        menu_item(MenuCommand::ZoomToggleLock, "鎖定縮放 (L)", zoom_locked),
     ];
     run_popup_menu(hwnd, &items)
 }
 
 pub fn show_image_menu(hwnd: HWND, show_exif: bool) -> Option<MenuSelection> {
     let items = vec![
-        (
-            MenuCommand::RotateCw as u32,
-            "順時針旋轉 90°".into(),
-            false,
-            false,
-        ),
-        (
-            MenuCommand::RotateCcw as u32,
-            "逆時針旋轉 90°".into(),
-            false,
-            false,
-        ),
-        (MenuCommand::FlipH as u32, "水平翻轉".into(), false, false),
-        (MenuCommand::FlipV as u32, "垂直翻轉".into(), false, false),
-        (0, String::new(), false, true),
-        (
-            MenuCommand::ToggleExif as u32,
-            "顯示 EXIF / 資訊浮層 (Tab)".into(),
+        menu_item(MenuCommand::RotateCw, "順時針旋轉 90° (R)", false),
+        menu_item(MenuCommand::RotateCcw, "逆時針旋轉 90°", false),
+        menu_item(MenuCommand::Rotate180, "旋轉 180°", false),
+        menu_item(MenuCommand::FlipH, "水平翻轉 (H)", false),
+        menu_item(MenuCommand::FlipV, "垂直翻轉 (V)", false),
+        menu_item(MenuCommand::ResetTransform, "重設旋轉與翻轉", false),
+        sep_item(),
+        menu_item(
+            MenuCommand::ToggleExif,
+            "顯示 EXIF / 資訊浮層 (Tab)",
             show_exif,
-            false,
         ),
     ];
     run_popup_menu(hwnd, &items)
@@ -381,12 +478,11 @@ pub fn show_copy_to_menu(hwnd: HWND, cfg: &AppConfig) -> Option<MenuSelection> {
         ));
     }
     if !items.is_empty() {
-        items.push((0, String::new(), false, true));
+        items.push(sep_item());
     }
-    items.push((
-        MenuCommand::AddCopyFolder as u32,
-        "新增快捷目標資料夾...".into(),
-        false,
+    items.push(menu_item(
+        MenuCommand::AddCopyFolder,
+        "新增快捷目標資料夾...",
         false,
     ));
     run_popup_menu(hwnd, &items)
@@ -408,7 +504,7 @@ pub fn show_bookmark_menu(
         false,
     )];
     if !cfg.view.bookmarks.is_empty() {
-        items.push((0, String::new(), false, true));
+        items.push(sep_item());
         for (i, b) in cfg.view.bookmarks.iter().take(10).enumerate() {
             items.push((
                 MenuCommand::BookmarkBase as u32 + i as u32,
@@ -475,18 +571,34 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
         1104 => MenuCommand::ViewStrip,
         1201 => MenuCommand::ZoomFitWindow,
         1202 => MenuCommand::ZoomFitWidth,
+        1205 => MenuCommand::ZoomFitHeight,
         1203 => MenuCommand::ZoomOriginal100,
         1204 => MenuCommand::ZoomToggleLock,
         1301 => MenuCommand::RotateCw,
         1302 => MenuCommand::RotateCcw,
+        1306 => MenuCommand::Rotate180,
         1303 => MenuCommand::FlipH,
         1304 => MenuCommand::FlipV,
+        1307 => MenuCommand::ResetTransform,
         1305 => MenuCommand::ToggleExif,
+        1308 => MenuCommand::ToggleThumbs,
+        1309 => MenuCommand::ToggleHdr,
+        1310 => MenuCommand::ToggleBookmark,
+        1311 => MenuCommand::ToggleAlwaysOnTop,
         1401 => MenuCommand::RevealInExplorer,
         1402 => MenuCommand::CopyPath,
+        1404 => MenuCommand::CopyImage,
+        1405 => MenuCommand::PasteImage,
+        1406 => MenuCommand::OpenExternal,
+        1407 => MenuCommand::SetAsWallpaper,
+        1408 => MenuCommand::QuickCopyFirst,
         1403 => MenuCommand::MoveToRecycleBin,
         1501 => MenuCommand::ToggleSlideshow,
         1600 => MenuCommand::AddCopyFolder,
+        1701 => MenuCommand::SortNatural,
+        1702 => MenuCommand::SortNameDesc,
+        1703 => MenuCommand::SortModifiedDesc,
+        1704 => MenuCommand::SortSizeDesc,
         _ => return None,
     };
     Some(MenuSelection::Command(cmd))

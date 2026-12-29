@@ -12,6 +12,7 @@ use self::pixel::parse_exif;
 pub struct DecodeOptions {
     pub enable_icc: bool,
     pub request_hdr: bool,
+    pub auto_rotate_exif: bool,
 }
 
 impl Default for DecodeOptions {
@@ -19,6 +20,7 @@ impl Default for DecodeOptions {
         Self {
             enable_icc: true,
             request_hdr: false,
+            auto_rotate_exif: true,
         }
     }
 }
@@ -93,7 +95,10 @@ impl ImageDecoder for HybridDecoder {
             return Err(DecodeError::EmptyInput);
         }
 
-        let exif = parse_exif(bytes);
+        let mut exif = parse_exif(bytes);
+        if !options.auto_rotate_exif {
+            exif.orientation = 1;
+        }
         let format = Self::detect_format(bytes, ext_hint);
 
         // HDR 16-bit float path prefers WIC directly when requested on non-animated inputs.

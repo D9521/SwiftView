@@ -1,4 +1,4 @@
-//! Shared Direct2D lightweight UI primitives reused by both main overlay and F5 settings window.
+//! Shared Direct2D lightweight UI primitives reused by overlay, dark context menu, and F5 settings.
 
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -9,28 +9,34 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::core::{PCWSTR, Result as WinResult};
 use windows_numerics::Vector2;
 
-// Exact BandiView Dark Design Tokens (Section 4.1)
+use crate::icons::{IconKind, draw_icon};
+
+// Exact BandiView Dark Design Tokens
 pub const COLOR_CANVAS_BG: D2D1_COLOR_F = rgba_u8(0x1E, 0x1E, 0x1E, 255);
 pub const COLOR_TITLEBAR: D2D1_COLOR_F = rgba_u8(0x2B, 0x2B, 0x2B, 255);
 pub const COLOR_TOOLBAR: D2D1_COLOR_F = rgba_u8(0x25, 0x25, 0x25, 255);
-pub const COLOR_DIVIDER: D2D1_COLOR_F = rgba_u8(0x33, 0x33, 0x33, 255);
-pub const COLOR_PILL_BG: D2D1_COLOR_F = rgba_u8(0x26, 0x26, 0x26, 230);
-pub const COLOR_PILL_BORDER: D2D1_COLOR_F = rgba_u8(0x4A, 0x4A, 0x4A, 255);
-pub const COLOR_TEXT: D2D1_COLOR_F = rgba_u8(0xD4, 0xD4, 0xD4, 255);
-pub const COLOR_TEXT_MUTED: D2D1_COLOR_F = rgba_u8(0x96, 0x96, 0x96, 255);
+pub const COLOR_DIVIDER: D2D1_COLOR_F = rgba_u8(0x36, 0x36, 0x36, 255);
+pub const COLOR_PILL_BG: D2D1_COLOR_F = rgba_u8(0x28, 0x28, 0x28, 236);
+pub const COLOR_PILL_BORDER: D2D1_COLOR_F = rgba_u8(0x4E, 0x4E, 0x4E, 255);
+pub const COLOR_TEXT: D2D1_COLOR_F = rgba_u8(0xDC, 0xDC, 0xDC, 255);
+pub const COLOR_TEXT_MUTED: D2D1_COLOR_F = rgba_u8(0x90, 0x90, 0x90, 255);
+pub const COLOR_TEXT_DISABLED: D2D1_COLOR_F = rgba_u8(0x62, 0x62, 0x62, 255);
 pub const COLOR_TEXT_HOVER: D2D1_COLOR_F = rgba_u8(0xFF, 0xFF, 0xFF, 255);
-pub const COLOR_HOVER_BG: D2D1_COLOR_F = rgba_u8(0xFF, 0xFF, 0xFF, 26);
+pub const COLOR_HOVER_BG: D2D1_COLOR_F = rgba_u8(0xFF, 0xFF, 0xFF, 28);
 pub const COLOR_CLOSE_HOVER: D2D1_COLOR_F = rgba_u8(0xE8, 0x11, 0x23, 255);
-pub const COLOR_ACCENT: D2D1_COLOR_F = rgba_u8(0x4D, 0xA3, 0xFF, 255);
-pub const COLOR_PANEL_BG: D2D1_COLOR_F = rgba_u8(0x20, 0x20, 0x20, 255);
-pub const COLOR_CARD_BG: D2D1_COLOR_F = rgba_u8(0x2A, 0x2A, 0x2A, 255);
-pub const COLOR_CONTROL_BG: D2D1_COLOR_F = rgba_u8(0x36, 0x36, 0x36, 255);
-pub const COLOR_HUD_BG: D2D1_COLOR_F = rgba_u8(0x16, 0x16, 0x16, 218);
+pub const COLOR_ACCENT: D2D1_COLOR_F = rgba_u8(0x3B, 0x99, 0xFC, 255);
+pub const COLOR_PANEL_BG: D2D1_COLOR_F = rgba_u8(0x1C, 0x1C, 0x1C, 255);
+pub const COLOR_SIDEBAR_BG: D2D1_COLOR_F = rgba_u8(0x18, 0x18, 0x18, 255);
+pub const COLOR_CARD_BG: D2D1_COLOR_F = rgba_u8(0x25, 0x25, 0x25, 255);
+pub const COLOR_CONTROL_BG: D2D1_COLOR_F = rgba_u8(0x34, 0x34, 0x34, 255);
+pub const COLOR_HUD_BG: D2D1_COLOR_F = rgba_u8(0x18, 0x18, 0x18, 230);
+pub const COLOR_MENU_BG: D2D1_COLOR_F = rgba_u8(0x26, 0x26, 0x26, 248);
 
 #[must_use]
 pub const fn rgba_u8(r: u8, g: u8, b: u8, a: u8) -> D2D1_COLOR_F {
@@ -82,11 +88,12 @@ impl RectF {
     }
 }
 
-/// Device-independent DirectWrite text formats shared by main overlay and F5 settings window.
+/// Device-independent DirectWrite text formats shared by overlay, menus, and F5 settings.
 pub struct UiTextFormats {
     pub small_center: IDWriteTextFormat,
     pub normal_left: IDWriteTextFormat,
     pub normal_center: IDWriteTextFormat,
+    pub right_small: IDWriteTextFormat,
     pub bold_left: IDWriteTextFormat,
     pub hud_left: IDWriteTextFormat,
 }
@@ -94,20 +101,28 @@ pub struct UiTextFormats {
 impl UiTextFormats {
     pub fn new(dwrite: &IDWriteFactory) -> WinResult<Self> {
         Ok(Self {
-            small_center: make_format(dwrite, 11.5, false, true, true)?,
-            normal_left: make_format(dwrite, 12.5, false, false, true)?,
-            normal_center: make_format(dwrite, 12.5, false, true, true)?,
-            bold_left: make_format(dwrite, 13.0, true, false, true)?,
-            hud_left: make_format(dwrite, 12.0, false, false, false)?,
+            small_center: make_format(dwrite, 12.5, false, AlignH::Center, true)?,
+            normal_left: make_format(dwrite, 13.0, false, AlignH::Left, true)?,
+            normal_center: make_format(dwrite, 13.5, false, AlignH::Center, true)?,
+            right_small: make_format(dwrite, 12.0, false, AlignH::Right, true)?,
+            bold_left: make_format(dwrite, 15.0, true, AlignH::Left, true)?,
+            hud_left: make_format(dwrite, 12.5, false, AlignH::Left, false)?,
         })
     }
+}
+
+#[derive(Clone, Copy)]
+enum AlignH {
+    Left,
+    Center,
+    Right,
 }
 
 fn make_format(
     dwrite: &IDWriteFactory,
     size: f32,
     bold: bool,
-    center_h: bool,
+    align_h: AlignH,
     center_v: bool,
 ) -> WinResult<IDWriteTextFormat> {
     let font: Vec<u16> = "Microsoft JhengHei UI\0".encode_utf16().collect();
@@ -129,13 +144,14 @@ fn make_format(
             PCWSTR(locale.as_ptr()),
         )?
     };
-    // SAFETY: Configuring alignment and single-line wrapping on newly created text format.
+    let text_align = match align_h {
+        AlignH::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        AlignH::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        AlignH::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    };
+    // SAFETY: Configuring alignment and wrapping on newly created text format.
     unsafe {
-        fmt.SetTextAlignment(if center_h {
-            DWRITE_TEXT_ALIGNMENT_CENTER
-        } else {
-            DWRITE_TEXT_ALIGNMENT_LEADING
-        })?;
+        fmt.SetTextAlignment(text_align)?;
         fmt.SetParagraphAlignment(if center_v {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         } else {
@@ -174,6 +190,13 @@ impl<'a> UiPainter<'a> {
         unsafe { self.dc.FillRectangle(&r, b) };
     }
 
+    pub fn stroke_rect(&self, rect: RectF, width: f32, color: D2D1_COLOR_F) {
+        let r = rect.to_d2d();
+        let b = self.brush_with(color);
+        // SAFETY: Valid D2D rect and brush on active context.
+        unsafe { self.dc.DrawRectangle(&r, b, width, None) };
+    }
+
     pub fn fill_rounded(&self, rect: RectF, radius: f32, color: D2D1_COLOR_F) {
         let rr = D2D1_ROUNDED_RECT {
             rect: rect.to_d2d(),
@@ -205,6 +228,17 @@ impl<'a> UiPainter<'a> {
         let b = self.brush_with(color);
         // SAFETY: Valid ellipse and brush on active context.
         unsafe { self.dc.FillEllipse(&ellipse, b) };
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, width: f32, color: D2D1_COLOR_F) {
+        let ellipse = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let b = self.brush_with(color);
+        // SAFETY: Valid ellipse and brush on active context.
+        unsafe { self.dc.DrawEllipse(&ellipse, b, width, None) };
     }
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: D2D1_COLOR_F) {
@@ -256,10 +290,10 @@ impl<'a> UiPainter<'a> {
             } else {
                 COLOR_HOVER_BG
             };
-            let radius = if danger_hover { 0.0 } else { 4.0 };
+            let radius = if danger_hover { 0.0 } else { 5.0 };
             self.fill_rounded(rect, radius, bg);
         } else if active {
-            self.fill_rounded(rect, 4.0, rgba_u8(0x4D, 0xA3, 0xFF, 40));
+            self.fill_rounded(rect, 5.0, rgba_u8(0x3B, 0x99, 0xFC, 42));
         }
 
         let fg = if active {
@@ -272,13 +306,44 @@ impl<'a> UiPainter<'a> {
         self.draw_text(label, rect, fmt, fg);
     }
 
+    pub fn draw_icon_button(
+        &self,
+        rect: RectF,
+        icon: IconKind,
+        icon_size: f32,
+        hovered: bool,
+        active: bool,
+        danger_hover: bool,
+    ) {
+        if hovered {
+            let bg = if danger_hover {
+                COLOR_CLOSE_HOVER
+            } else {
+                COLOR_HOVER_BG
+            };
+            let radius = if danger_hover { 0.0 } else { 8.0 };
+            self.fill_rounded(rect, radius, bg);
+        } else if active {
+            self.fill_rounded(rect, 8.0, rgba_u8(0x3B, 0x99, 0xFC, 42));
+        }
+
+        let fg = if active {
+            COLOR_ACCENT
+        } else if hovered {
+            COLOR_TEXT_HOVER
+        } else {
+            COLOR_TEXT
+        };
+        draw_icon(self, rect, icon, icon_size, fg);
+    }
+
     pub fn draw_toggle(&self, rect: RectF, checked: bool, hovered: bool) {
         let track_color = if checked {
             COLOR_ACCENT
         } else if hovered {
-            rgba_u8(0x55, 0x55, 0x55, 255)
+            rgba_u8(0x5A, 0x5A, 0x5A, 255)
         } else {
-            rgba_u8(0x44, 0x44, 0x44, 255)
+            rgba_u8(0x48, 0x48, 0x48, 255)
         };
         let r = rect.h * 0.5;
         self.fill_rounded(rect, r, track_color);
@@ -291,33 +356,69 @@ impl<'a> UiPainter<'a> {
         self.fill_circle(knob_cx, rect.y + r, knob_r.max(3.0), COLOR_TEXT_HOVER);
     }
 
-    pub fn draw_slider(&self, rect: RectF, fraction: f32, hovered: bool) {
+    /// BandiView-style recessed rounded pill progress/scrub track.
+    pub fn draw_scrub_bar(&self, rect: RectF, fraction: f32, has_pages: bool, hovered: bool) {
         let frac = fraction.clamp(0.0, 1.0);
-        let track_h = 4.0;
+        let track_h = (rect.h * 0.44).clamp(10.0, 16.0);
         let track_y = rect.y + (rect.h - track_h) * 0.5;
+        let track_r = track_h * 0.5;
         let track = RectF::new(rect.x, track_y, rect.w, track_h);
-        self.fill_rounded(track, 2.0, rgba_u8(0x50, 0x50, 0x50, 255));
+        self.fill_rounded(track, track_r, rgba_u8(0x19, 0x19, 0x19, 255));
+        self.stroke_rounded(
+            track,
+            track_r,
+            1.0,
+            if hovered {
+                rgba_u8(0x64, 0x64, 0x64, 255)
+            } else {
+                rgba_u8(0x3E, 0x3E, 0x3E, 255)
+            },
+        );
 
-        let fill_w = (rect.w * frac).max(0.0);
-        if fill_w > 0.5 {
-            self.fill_rounded(
-                RectF::new(rect.x, track_y, fill_w, track_h),
-                2.0,
-                COLOR_ACCENT,
+        if !has_pages {
+            return;
+        }
+        let fill_w = (rect.w * frac).max(track_h.min(rect.w));
+        self.fill_rounded(
+            RectF::new(rect.x, track_y, fill_w, track_h),
+            track_r,
+            rgba_u8(0x3B, 0x99, 0xFC, 185),
+        );
+        if hovered {
+            let thumb_x = (rect.x + rect.w * frac).clamp(rect.x + track_r, rect.right() - track_r);
+            self.fill_circle(
+                thumb_x,
+                rect.y + rect.h * 0.5,
+                track_r + 1.5,
+                COLOR_TEXT_HOVER,
             );
         }
-        let thumb_r = if hovered { 6.5 } else { 5.0 };
-        self.fill_circle(
-            rect.x + fill_w,
-            rect.y + rect.h * 0.5,
-            thumb_r,
-            COLOR_TEXT_HOVER,
-        );
+    }
+
+    /// Draws subtle dark checkerboard behind transparent images when enabled.
+    pub fn draw_checkerboard(&self, rect: RectF, cell: f32) {
+        let c1 = rgba_u8(0x2B, 0x2B, 0x2B, 255);
+        let c2 = rgba_u8(0x39, 0x39, 0x39, 255);
+        self.fill_rect(rect, c1);
+        let step = cell.max(8.0);
+        let cols = (rect.w / step).ceil() as usize;
+        let rows = (rect.h / step).ceil() as usize;
+        for row in 0..rows.min(180) {
+            let y = rect.y + row as f32 * step;
+            let h = (rect.bottom() - y).min(step);
+            for col in 0..cols.min(240) {
+                if (row + col) % 2 == 1 {
+                    let x = rect.x + col as f32 * step;
+                    let w = (rect.right() - x).min(step);
+                    self.fill_rect(RectF::new(x, y, w, h), c2);
+                }
+            }
+        }
     }
 
     /// Draws the 4-color geometric SwiftView icon in the custom title bar.
     pub fn draw_app_logo_4tiles(&self, x: f32, y: f32, size: f32) {
-        let gap = 1.5;
+        let gap = 1.6;
         let cell = (size - gap) * 0.5;
         self.fill_rounded(
             RectF::new(x, y, cell, cell),
@@ -341,36 +442,42 @@ impl<'a> UiPainter<'a> {
         );
     }
 
-    /// Draws the BandiView-inspired minimal gray 4-tile geometric empty canvas emblem
-    /// with a subtle bottom-right folded corner cue.
+    /// Draws the BandiView-style 4-tile geometric empty canvas emblem with folded bottom-right corner.
     pub fn draw_empty_canvas_emblem(&self, cx: f32, cy: f32, fmt: &IDWriteTextFormat) {
-        let total = 96.0;
-        let gap = 6.0;
+        let total = 112.0;
+        let gap = 7.0;
         let cell = (total - gap) * 0.5;
         let x0 = cx - total * 0.5;
         let y0 = cy - total * 0.5 - 16.0;
 
-        let tile_color = rgba_u8(0x36, 0x36, 0x36, 255);
-        let fold_color = rgba_u8(0x4A, 0x4A, 0x4A, 255);
+        let tile_color = rgba_u8(0x44, 0x44, 0x44, 255);
+        let fold_color = rgba_u8(0x62, 0x62, 0x62, 255);
 
-        self.fill_rounded(RectF::new(x0, y0, cell, cell), 5.0, tile_color);
-        self.fill_rounded(RectF::new(x0 + cell + gap, y0, cell, cell), 5.0, tile_color);
-        self.fill_rounded(RectF::new(x0, y0 + cell + gap, cell, cell), 5.0, tile_color);
-
-        // Bottom-right tile with subtle folded corner highlight.
-        let br = RectF::new(x0 + cell + gap, y0 + cell + gap, cell, cell);
-        self.fill_rounded(br, 5.0, tile_color);
+        self.fill_rounded(RectF::new(x0 - 4.0, y0 + 5.0, cell, cell), 4.0, tile_color);
         self.fill_rounded(
-            RectF::new(br.right() - 14.0, br.bottom() - 14.0, 14.0, 14.0),
-            3.0,
+            RectF::new(x0 + cell + gap - 2.0, y0 - 4.0, cell, cell),
+            4.0,
+            tile_color,
+        );
+        self.fill_rounded(
+            RectF::new(x0 + 2.0, y0 + cell + gap + 4.0, cell, cell),
+            4.0,
+            tile_color,
+        );
+
+        let br = RectF::new(x0 + cell + gap + 3.0, y0 + cell + gap - 2.0, cell, cell);
+        self.fill_rounded(br, 4.0, tile_color);
+        self.fill_rounded(
+            RectF::new(br.right() - 16.0, br.bottom() - 16.0, 16.0, 16.0),
+            2.0,
             fold_color,
         );
         self.fill_rect(
-            RectF::new(br.right() - 7.0, br.bottom() - 7.0, 7.0, 7.0),
+            RectF::new(br.right() - 8.0, br.bottom() - 8.0, 8.0, 8.0),
             COLOR_CANVAS_BG,
         );
 
-        let hint = RectF::new(cx - 220.0, y0 + total + 18.0, 440.0, 24.0);
+        let hint = RectF::new(cx - 240.0, y0 + total + 24.0, 480.0, 26.0);
         self.draw_text(
             "拖放圖片、資料夾或壓縮檔至此，或雙擊開啟檔案",
             hint,

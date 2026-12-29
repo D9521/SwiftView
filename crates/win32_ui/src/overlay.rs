@@ -1,22 +1,24 @@
-//! BandiView-style Direct2D overlay: custom title bar, pinnable auto-hide top toolbar,
-//! floating bottom pill bar with interactive scrub bar, expandable thumbnail strip, and EXIF HUD.
+//! BandiView-style responsive Direct2D overlay: custom title bar, pinnable top toolbar,
+//! large comfortable floating bottom pill bar with crisp vector icons & recessed scrub bar,
+//! expandable thumbnail strip, and EXIF HUD.
 
 use swiftview_core::config::AppConfig;
 use swiftview_core::viewport::ViewMode;
 
+use crate::icons::IconKind;
 use crate::widgets::{
     COLOR_ACCENT, COLOR_DIVIDER, COLOR_HUD_BG, COLOR_PILL_BG, COLOR_PILL_BORDER, COLOR_TEXT,
     COLOR_TEXT_HOVER, COLOR_TEXT_MUTED, COLOR_TITLEBAR, COLOR_TOOLBAR, RectF, UiPainter,
     UiTextFormats, rgba_u8,
 };
 
-pub const TITLEBAR_H_DIP: f32 = 32.0;
-pub const TOOLBAR_H_DIP: f32 = 28.0;
-pub const PILL_H_DIP: f32 = 38.0;
-pub const PILL_MARGIN_BOTTOM_DIP: f32 = 16.0;
-pub const THUMB_STRIP_H_DIP: f32 = 88.0;
-pub const TOP_REVEAL_ZONE_DIP: f32 = 72.0;
-pub const BOTTOM_REVEAL_ZONE_DIP: f32 = 96.0;
+pub const TITLEBAR_H_DIP: f32 = 34.0;
+pub const TOOLBAR_H_DIP: f32 = 32.0;
+pub const BASE_PILL_H_DIP: f32 = 48.0;
+pub const PILL_MARGIN_BOTTOM_DIP: f32 = 18.0;
+pub const THUMB_STRIP_H_DIP: f32 = 92.0;
+pub const TOP_REVEAL_ZONE_DIP: f32 = 76.0;
+pub const BOTTOM_REVEAL_ZONE_DIP: f32 = 108.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
@@ -53,6 +55,8 @@ pub struct OverlayButton {
     pub target: HitTarget,
     pub rect: RectF,
     pub label: &'static str,
+    pub icon: Option<IconKind>,
+    pub icon_size: f32,
     pub active: bool,
     pub danger_hover: bool,
 }
@@ -82,9 +86,11 @@ pub struct OverlayModel {
 
 /// Computed layout rectangles in DIPs for hit-testing and painting.
 pub struct OverlayLayout {
+    pub width_dip: f32,
     pub titlebar_rect: RectF,
     pub toolbar_rect: RectF,
     pub pill_rect: RectF,
+    pub pill_sep_xs: [f32; 2],
     pub scrub_rect: RectF,
     pub thumb_strip_rect: Option<RectF>,
     pub buttons: Vec<OverlayButton>,
@@ -118,22 +124,24 @@ impl OverlayLayout {
             push_toolbar_buttons(&mut buttons, width_dip, toolbar_y, model, cfg);
         }
 
-        let (pill_rect, scrub_rect) = if model.bottom_visible {
+        let (pill_rect, scrub_rect, pill_sep_xs) = if model.bottom_visible {
             build_pill_bar(&mut buttons, width_dip, height_dip, model, cfg)
         } else {
-            (RectF::default(), RectF::default())
+            (RectF::default(), RectF::default(), [0.0, 0.0])
         };
 
         let (thumb_strip_rect, thumb_items) = if model.show_thumbs && model.total_pages > 0 {
-            build_thumb_strip(width_dip, height_dip, model)
+            build_thumb_strip(width_dip, height_dip, pill_rect.y, model)
         } else {
             (None, Vec::new())
         };
 
         Self {
+            width_dip,
             titlebar_rect,
             toolbar_rect,
             pill_rect,
+            pill_sep_xs,
             scrub_rect,
             thumb_strip_rect,
             buttons,
@@ -185,24 +193,21 @@ impl OverlayLayout {
             return;
         }
         p.fill_rect(self.titlebar_rect, COLOR_TITLEBAR);
-        p.draw_app_logo_4tiles(10.0, 8.0, 16.0);
+        p.draw_app_logo_4tiles(11.0, 9.0, 16.0);
 
-        let title_w = (self.titlebar_rect.w - 208.0).max(60.0);
-        let title_r = RectF::new(34.0, 0.0, title_w, TITLEBAR_H_DIP);
+        let caption_total_w = 46.0 * 4.0;
+        let title_w = (self.titlebar_rect.w - caption_total_w - 42.0).max(40.0);
+        let title_r = RectF::new(36.0, 0.0, title_w, TITLEBAR_H_DIP);
         p.draw_text(&model.title_text, title_r, &fmts.normal_left, COLOR_TEXT);
 
         for btn in &self.buttons {
-            if matches!(
-                btn.target,
-                HitTarget::WinFullscreen
-                    | HitTarget::WinMinimize
-                    | HitTarget::WinMaximize
-                    | HitTarget::WinClose
-            ) {
-                p.draw_button(
+            if is_caption_button(btn.target)
+                && let Some(icon) = btn.icon
+            {
+                p.draw_icon_button(
                     btn.rect,
-                    btn.label,
-                    &fmts.normal_center,
+                    icon,
+                    btn.icon_size,
                     model.hovered == btn.target,
                     btn.active,
                     btn.danger_hover,
@@ -225,7 +230,19 @@ impl OverlayLayout {
             COLOR_DIVIDER,
         );
         for btn in &self.buttons {
-            if is_top_button(btn.target) {
+            if !is_top_button(btn.target) {
+                continue;
+            }
+            if let Some(icon) = btn.icon {
+                p.draw_icon_button(
+                    btn.rect,
+                    icon,
+                    btn.icon_size,
+                    model.hovered == btn.target,
+                    btn.active,
+                    false,
+                );
+            } else {
                 p.draw_button(
                     btn.rect,
                     btn.label,
@@ -242,35 +259,26 @@ impl OverlayLayout {
         if self.pill_rect.w <= 0.0 {
             return;
         }
-        p.fill_rounded(self.pill_rect, 18.0, COLOR_PILL_BG);
-        p.stroke_rounded(self.pill_rect, 18.0, 1.0, COLOR_PILL_BORDER);
+        let radius = self.pill_rect.h * 0.5;
+        p.fill_rounded(self.pill_rect, radius, COLOR_PILL_BG);
+        p.stroke_rounded(self.pill_rect, radius, 1.0, COLOR_PILL_BORDER);
 
-        // Vertical separators between icon groups.
-        let sep_y1 = self.pill_rect.y + 10.0;
-        let sep_y2 = self.pill_rect.bottom() - 10.0;
-        p.draw_line(
-            self.pill_rect.x + 74.0,
-            sep_y1,
-            self.pill_rect.x + 74.0,
-            sep_y2,
-            1.0,
-            COLOR_DIVIDER,
-        );
-        p.draw_line(
-            self.pill_rect.x + 206.0,
-            sep_y1,
-            self.pill_rect.x + 206.0,
-            sep_y2,
-            1.0,
-            COLOR_DIVIDER,
-        );
+        let sep_y1 = self.pill_rect.y + 11.0;
+        let sep_y2 = self.pill_rect.bottom() - 11.0;
+        for sx in self.pill_sep_xs {
+            if sx > self.pill_rect.x {
+                p.draw_line(sx, sep_y1, sx, sep_y2, 1.0, COLOR_DIVIDER);
+            }
+        }
 
         for btn in &self.buttons {
-            if is_pill_button(btn.target) {
-                p.draw_button(
+            if is_pill_button(btn.target)
+                && let Some(icon) = btn.icon
+            {
+                p.draw_icon_button(
                     btn.rect,
-                    btn.label,
-                    &fmts.small_center,
+                    icon,
+                    btn.icon_size,
                     model.hovered == btn.target,
                     btn.active,
                     false,
@@ -278,24 +286,27 @@ impl OverlayLayout {
             }
         }
 
-        let frac = if model.total_pages > 1 {
-            model.page_index as f32 / (model.total_pages - 1) as f32
-        } else {
-            0.0
-        };
-        p.draw_slider(
-            self.scrub_rect,
-            frac,
-            model.hovered == HitTarget::PillScrubBar,
-        );
+        if self.scrub_rect.w > 18.0 {
+            let frac = if model.total_pages > 1 {
+                model.page_index as f32 / (model.total_pages - 1) as f32
+            } else {
+                0.0
+            };
+            p.draw_scrub_bar(
+                self.scrub_rect,
+                frac,
+                model.total_pages > 0,
+                model.hovered == HitTarget::PillScrubBar,
+            );
+        }
 
         if let Some((hover_idx, hover_x)) = model.scrub_hover_page {
             let tip = format!("{} / {}", hover_idx + 1, model.total_pages.max(1));
             let tip_rect = RectF::new(
-                (hover_x - 36.0).max(8.0),
-                self.pill_rect.y - 28.0,
-                72.0,
-                22.0,
+                (hover_x - 38.0).max(8.0),
+                self.pill_rect.y - 30.0,
+                76.0,
+                24.0,
             );
             p.fill_rounded(tip_rect, 6.0, COLOR_HUD_BG);
             p.stroke_rounded(tip_rect, 6.0, 1.0, COLOR_PILL_BORDER);
@@ -314,20 +325,20 @@ impl OverlayLayout {
             let selected = idx == model.page_index;
             let hovered = model.hovered == HitTarget::ThumbItem(idx);
             let bg = if selected {
-                rgba_u8(0x4D, 0xA3, 0xFF, 55)
+                rgba_u8(0x3B, 0x99, 0xFC, 58)
             } else if hovered {
                 rgba_u8(0xFF, 0xFF, 0xFF, 24)
             } else {
                 rgba_u8(0x2D, 0x2D, 0x2D, 255)
             };
-            p.fill_rounded(rect, 5.0, bg);
+            p.fill_rounded(rect, 6.0, bg);
             if selected {
-                p.stroke_rounded(rect, 5.0, 1.5, COLOR_ACCENT);
+                p.stroke_rounded(rect, 6.0, 1.5, COLOR_ACCENT);
             }
             let num_label = format!("{}", idx + 1);
             p.draw_text(
                 &num_label,
-                RectF::new(rect.x, rect.y + 8.0, rect.w, 26.0),
+                RectF::new(rect.x, rect.y + 8.0, rect.w, 28.0),
                 &fmts.normal_center,
                 if selected {
                     COLOR_TEXT_HOVER
@@ -357,9 +368,10 @@ impl OverlayLayout {
         } else {
             TITLEBAR_H_DIP + 10.0
         };
-        let line_h = 19.0;
+        let line_h = 20.0;
         let box_h = 18.0 + (model.exif_lines.len() as f32) * line_h;
-        let hud = RectF::new(14.0, top, 340.0, box_h);
+        let hud_w = (self.width_dip - 28.0).clamp(240.0, 360.0);
+        let hud = RectF::new(14.0, top, hud_w, box_h);
         p.fill_rounded(hud, 8.0, COLOR_HUD_BG);
         p.stroke_rounded(hud, 8.0, 1.0, COLOR_PILL_BORDER);
 
@@ -378,37 +390,44 @@ impl OverlayLayout {
         let Some(msg) = &model.toast_text else {
             return;
         };
-        let w = 320.0;
-        let x = ((self.titlebar_rect.w.max(640.0) - w) * 0.5).max(16.0);
-        let y = if model.top_visible { 72.0 } else { 44.0 };
-        let r = RectF::new(x, y, w, 30.0);
-        p.fill_rounded(r, 14.0, COLOR_HUD_BG);
-        p.stroke_rounded(r, 14.0, 1.0, COLOR_ACCENT);
+        let w = (self.width_dip - 32.0).clamp(220.0, 360.0);
+        let x = ((self.width_dip - w) * 0.5).max(16.0);
+        let y = if model.top_visible { 78.0 } else { 48.0 };
+        let r = RectF::new(x, y, w, 32.0);
+        p.fill_rounded(r, 15.0, COLOR_HUD_BG);
+        p.stroke_rounded(r, 15.0, 1.0, COLOR_ACCENT);
         p.draw_text(msg, r, &fmts.small_center, COLOR_TEXT_HOVER);
     }
 }
 
 fn push_titlebar_buttons(buttons: &mut Vec<OverlayButton>, width_dip: f32, model: &OverlayModel) {
-    let bw = 42.0;
+    let bw = 46.0;
     let bh = TITLEBAR_H_DIP;
     let items = [
-        (HitTarget::WinFullscreen, "↗", false, false),
-        (HitTarget::WinMinimize, "─", false, false),
+        (HitTarget::WinFullscreen, IconKind::Fullscreen, 12.0, false),
+        (HitTarget::WinMinimize, IconKind::Minimize, 11.0, false),
         (
             HitTarget::WinMaximize,
-            if model.is_maximized { "❐" } else { "□" },
-            false,
+            if model.is_maximized {
+                IconKind::Restore
+            } else {
+                IconKind::Maximize
+            },
+            11.0,
             false,
         ),
-        (HitTarget::WinClose, "×", false, true),
+        (HitTarget::WinClose, IconKind::Close, 11.5, true),
     ];
-    let start_x = (width_dip - bw * items.len() as f32).max(160.0);
-    for (i, (target, label, active, danger)) in items.into_iter().enumerate() {
+    // Anchor strictly to right edge so caption buttons NEVER clip off-screen on narrow windows.
+    let start_x = (width_dip - bw * items.len() as f32).max(0.0);
+    for (i, (target, icon, icon_size, danger)) in items.into_iter().enumerate() {
         buttons.push(OverlayButton {
             target,
             rect: RectF::new(start_x + i as f32 * bw, 0.0, bw, bh),
-            label,
-            active,
+            label: "",
+            icon: Some(icon),
+            icon_size,
+            active: false,
             danger_hover: danger,
         });
     }
@@ -421,45 +440,69 @@ fn push_toolbar_buttons(
     model: &OverlayModel,
     cfg: &AppConfig,
 ) {
+    let bh = TOOLBAR_H_DIP - 4.0;
+    let by = y + 2.0;
+    let file_w = 50.0;
     buttons.push(OverlayButton {
         target: HitTarget::TopFile,
-        rect: RectF::new(6.0, y + 2.0, 48.0, TOOLBAR_H_DIP - 4.0),
+        rect: RectF::new(6.0, by, file_w, bh),
         label: "檔案",
+        icon: None,
+        icon_size: 0.0,
         active: false,
         danger_hover: false,
     });
 
-    let right_specs: [(HitTarget, &str, f32, bool); 8] = [
-        (HitTarget::TopBookmark, "書籤", 44.0, model.bookmarked),
-        (
-            HitTarget::TopGroup,
-            "群組",
-            44.0,
-            model.view_mode != ViewMode::Single,
-        ),
-        (HitTarget::TopZoom, "縮放", 44.0, false),
-        (HitTarget::TopHdr, "HDR", 42.0, model.hdr_active),
-        (HitTarget::TopImage, "影像", 44.0, model.show_exif),
+    // Pin button always anchors at far right; remaining items lay out right-to-left while space permits.
+    let pin_w = 32.0;
+    let pin_x = (width_dip - pin_w - 6.0).max(file_w + 12.0);
+    buttons.push(OverlayButton {
+        target: HitTarget::TopPin,
+        rect: RectF::new(pin_x, by, pin_w, bh),
+        label: "",
+        icon: Some(IconKind::Pin),
+        icon_size: 13.5,
+        active: cfg.view.pin_top_bar,
+        danger_hover: false,
+    });
+
+    let right_specs: [(HitTarget, &str, f32, bool); 7] = [
+        (HitTarget::TopCopyTo, "複製到", 56.0, false),
         (
             HitTarget::TopSlideshow,
             "幻燈放映",
-            64.0,
+            68.0,
             model.slideshow_active,
         ),
-        (HitTarget::TopCopyTo, "複製到", 52.0, false),
-        (HitTarget::TopPin, "📌", 28.0, cfg.view.pin_top_bar),
+        (HitTarget::TopImage, "影像", 46.0, model.show_exif),
+        (HitTarget::TopHdr, "HDR", 46.0, model.hdr_active),
+        (HitTarget::TopZoom, "縮放", 46.0, false),
+        (
+            HitTarget::TopGroup,
+            "群組",
+            46.0,
+            model.view_mode != ViewMode::Single,
+        ),
+        (HitTarget::TopBookmark, "書籤", 46.0, model.bookmarked),
     ];
-    let total_w: f32 = right_specs.iter().map(|s| s.2 + 4.0).sum();
-    let mut x = (width_dip - total_w - 6.0).max(60.0);
+
+    let min_x = file_w + 14.0;
+    let mut cursor_right = pin_x - 4.0;
     for (target, label, w, active) in right_specs {
+        let bx = cursor_right - w;
+        if bx < min_x {
+            break;
+        }
         buttons.push(OverlayButton {
             target,
-            rect: RectF::new(x, y + 2.0, w, TOOLBAR_H_DIP - 4.0),
+            rect: RectF::new(bx, by, w, bh),
             label,
+            icon: None,
+            icon_size: 0.0,
             active,
             danger_hover: false,
         });
-        x += w + 4.0;
+        cursor_right = bx - 4.0;
     }
 }
 
@@ -469,59 +512,130 @@ fn build_pill_bar(
     height_dip: f32,
     model: &OverlayModel,
     cfg: &AppConfig,
-) -> (RectF, RectF) {
-    let pill_w = (width_dip - 48.0).clamp(420.0, 620.0);
+) -> (RectF, RectF, [f32; 2]) {
+    let user_scale = cfg.view.pill_scale.scale_factor();
+    let eff_scale = user_scale * ((width_dip - 24.0) / 520.0).clamp(0.72, 1.0);
+    let pill_h = (BASE_PILL_H_DIP * eff_scale).clamp(38.0, 58.0);
+    let btn_s = (pill_h - 8.0).clamp(30.0, 48.0);
+    let icon_s = (btn_s * 0.50).clamp(15.0, 23.0);
+    let gap = (3.0 * eff_scale).max(2.0);
+    let pad_x = (12.0 * eff_scale).max(8.0);
+    let sep_gap = (12.0 * eff_scale).max(8.0);
+
+    let fixed_w = pad_x * 2.0 + btn_s * 9.0 + gap * 7.0 + sep_gap * 2.0 + 16.0;
+    let pill_w = (740.0 * user_scale)
+        .max(fixed_w + 180.0)
+        .min((width_dip - 24.0).max(fixed_w));
     let pill_x = ((width_dip - pill_w) * 0.5).max(8.0);
-    let pill_y = (height_dip - PILL_H_DIP - PILL_MARGIN_BOTTOM_DIP).max(TITLEBAR_H_DIP + 36.0);
-    let pill_rect = RectF::new(pill_x, pill_y, pill_w, PILL_H_DIP);
+    let pill_y = (height_dip - pill_h - PILL_MARGIN_BOTTOM_DIP).max(TITLEBAR_H_DIP + 36.0);
+    let pill_rect = RectF::new(pill_x, pill_y, pill_w, pill_h);
+    let by = pill_y + (pill_h - btn_s) * 0.5;
 
-    let by = pill_y + 5.0;
-    let bh = 28.0;
-    let specs: [(HitTarget, &str, f32, f32, bool); 9] = [
-        (HitTarget::PillOpen, "🖼", 10.0, 28.0, false),
-        (HitTarget::PillThumbs, "☰", 42.0, 28.0, model.show_thumbs),
-        (HitTarget::PillZoomOut, "−", 80.0, 28.0, false),
-        (HitTarget::PillZoomToggle, "🔍", 110.0, 28.0, false),
-        (HitTarget::PillZoomIn, "+", 140.0, 28.0, false),
-        (HitTarget::PillRotateCw, "↻", 170.0, 28.0, false),
-        (HitTarget::PillPrev, "<", 212.0, 26.0, false),
-        (HitTarget::PillNext, ">", 240.0, 26.0, false),
-        (
-            HitTarget::PillPin,
-            "📌",
-            pill_w - 36.0,
-            28.0,
-            cfg.view.pin_bottom_bar,
-        ),
-    ];
-    for (target, label, dx, w, active) in specs {
-        buttons.push(OverlayButton {
-            target,
-            rect: RectF::new(pill_x + dx, by, w, bh),
-            label,
-            active,
-            danger_hover: false,
-        });
+    let m = PillMetrics {
+        start_x: pill_x + pad_x,
+        by,
+        btn_s,
+        icon_s,
+        gap,
+        sep_gap,
+    };
+    let (end_x, seps) = push_pill_left_groups(buttons, m, model.show_thumbs);
+    let pin_x = pill_rect.right() - pad_x - btn_s;
+    buttons.push(pill_icon_btn(
+        HitTarget::PillPin,
+        RectF::new(pin_x, by, btn_s, btn_s),
+        IconKind::Pin,
+        icon_s * 0.92,
+        cfg.view.pin_bottom_bar,
+    ));
+    let scrub_x = end_x + 6.0;
+    let scrub_rect = RectF::new(scrub_x, by, (pin_x - scrub_x - 10.0).max(0.0), btn_s);
+    (pill_rect, scrub_rect, seps)
+}
+
+#[derive(Clone, Copy)]
+struct PillMetrics {
+    start_x: f32,
+    by: f32,
+    btn_s: f32,
+    icon_s: f32,
+    gap: f32,
+    sep_gap: f32,
+}
+
+fn pill_icon_btn(
+    target: HitTarget,
+    rect: RectF,
+    icon: IconKind,
+    icon_size: f32,
+    active: bool,
+) -> OverlayButton {
+    OverlayButton {
+        target,
+        rect,
+        label: "",
+        icon: Some(icon),
+        icon_size,
+        active,
+        danger_hover: false,
     }
+}
 
-    let scrub_x = pill_x + 274.0;
-    let scrub_w = (pill_w - 274.0 - 44.0).max(60.0);
-    let scrub_rect = RectF::new(scrub_x, pill_y + 7.0, scrub_w, 24.0);
-    (pill_rect, scrub_rect)
+fn push_pill_left_groups(
+    buttons: &mut Vec<OverlayButton>,
+    m: PillMetrics,
+    show_thumbs: bool,
+) -> (f32, [f32; 2]) {
+    let mut x = m.start_x;
+    let step = m.btn_s + m.gap;
+    let groups: [&[(HitTarget, IconKind, bool)]; 3] = [
+        &[
+            (HitTarget::PillOpen, IconKind::OpenImage, false),
+            (HitTarget::PillThumbs, IconKind::ThumbList, show_thumbs),
+        ],
+        &[
+            (HitTarget::PillZoomOut, IconKind::ZoomOut, false),
+            (HitTarget::PillZoomToggle, IconKind::ZoomSearch, false),
+            (HitTarget::PillZoomIn, IconKind::ZoomIn, false),
+            (HitTarget::PillRotateCw, IconKind::RotateCw, false),
+        ],
+        &[
+            (HitTarget::PillPrev, IconKind::Prev, false),
+            (HitTarget::PillNext, IconKind::Next, false),
+        ],
+    ];
+    let mut seps = [0.0f32; 2];
+    for (gi, grp) in groups.iter().enumerate() {
+        for &(target, icon, active) in *grp {
+            buttons.push(pill_icon_btn(
+                target,
+                RectF::new(x, m.by, m.btn_s, m.btn_s),
+                icon,
+                m.icon_s,
+                active,
+            ));
+            x += step;
+        }
+        if gi < 2 {
+            seps[gi] = x + (m.sep_gap - m.gap) * 0.5;
+            x += m.sep_gap;
+        }
+    }
+    (x, seps)
 }
 
 fn build_thumb_strip(
     width_dip: f32,
-    height_dip: f32,
+    _height_dip: f32,
+    pill_top_y: f32,
     model: &OverlayModel,
 ) -> (Option<RectF>, Vec<(usize, RectF)>) {
-    let strip_w = (width_dip - 48.0).clamp(320.0, 820.0);
+    let strip_w = (width_dip - 36.0).clamp(260.0, 860.0);
     let strip_x = ((width_dip - strip_w) * 0.5).max(8.0);
-    let strip_y = (height_dip - PILL_H_DIP - PILL_MARGIN_BOTTOM_DIP - THUMB_STRIP_H_DIP - 8.0)
-        .max(TITLEBAR_H_DIP + 36.0);
+    let strip_y = (pill_top_y - THUMB_STRIP_H_DIP - 10.0).max(TITLEBAR_H_DIP + 36.0);
     let strip_rect = RectF::new(strip_x, strip_y, strip_w, THUMB_STRIP_H_DIP);
 
-    let item_w = 78.0;
+    let item_w = 82.0;
     let gap = 8.0;
     let max_slots = ((strip_w - 16.0) / (item_w + gap)).floor().max(1.0) as usize;
     let half = max_slots / 2;
@@ -540,6 +654,16 @@ fn build_thumb_strip(
         ));
     }
     (Some(strip_rect), items)
+}
+
+const fn is_caption_button(t: HitTarget) -> bool {
+    matches!(
+        t,
+        HitTarget::WinFullscreen
+            | HitTarget::WinMinimize
+            | HitTarget::WinMaximize
+            | HitTarget::WinClose
+    )
 }
 
 const fn is_top_button(t: HitTarget) -> bool {
@@ -570,4 +694,71 @@ const fn is_pill_button(t: HitTarget) -> bool {
             | HitTarget::PillNext
             | HitTarget::PillPin
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_model() -> OverlayModel {
+        OverlayModel {
+            title_text: "test.jpg [1/10] (2896x4096) - 26%".to_owned(),
+            is_maximized: false,
+            is_fullscreen: false,
+            has_image: true,
+            page_index: 0,
+            total_pages: 10,
+            view_mode: ViewMode::Single,
+            hdr_active: false,
+            bookmarked: false,
+            slideshow_active: false,
+            show_thumbs: false,
+            show_exif: false,
+            exif_lines: Vec::new(),
+            toast_text: None,
+            top_visible: true,
+            bottom_visible: true,
+            hovered: HitTarget::None,
+            scrub_hover_page: None,
+            thumb_names: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn narrow_window_keeps_caption_toolbar_and_pill_inside_bounds() {
+        let cfg = AppConfig::default();
+        let model = sample_model();
+        let layout = OverlayLayout::compute(520.0, 360.0, &model, &cfg);
+
+        // All 4 caption buttons exist and stay strictly inside [0..520].
+        for target in [
+            HitTarget::WinFullscreen,
+            HitTarget::WinMinimize,
+            HitTarget::WinMaximize,
+            HitTarget::WinClose,
+        ] {
+            let btn = layout.buttons.iter().find(|b| b.target == target).unwrap();
+            assert!(btn.rect.x >= 0.0 && btn.rect.right() <= 520.5);
+        }
+
+        // Bottom pill bar stays visible and fully inside [0..520, 0..360].
+        assert!(layout.pill_rect.w > 200.0);
+        assert!(layout.pill_rect.x >= 0.0 && layout.pill_rect.right() <= 520.5);
+        assert!(layout.pill_rect.y >= 0.0 && layout.pill_rect.bottom() <= 360.5);
+    }
+
+    #[test]
+    fn standard_window_pill_buttons_are_large_and_comfortable() {
+        let cfg = AppConfig::default();
+        let model = sample_model();
+        let layout = OverlayLayout::compute(1280.0, 820.0, &model, &cfg);
+
+        assert!(layout.pill_rect.h >= 46.0);
+        let open_btn = layout
+            .buttons
+            .iter()
+            .find(|b| b.target == HitTarget::PillOpen)
+            .unwrap();
+        assert!(open_btn.rect.w >= 38.0 && open_btn.rect.h >= 38.0);
+    }
 }

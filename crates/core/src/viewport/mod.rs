@@ -17,6 +17,7 @@ const ZOOM_STEP_FACTOR: f32 = 1.15;
 pub enum ZoomMode {
     FitWindow,
     FitWidth,
+    FitHeight,
     Original100,
     Custom(f32),
 }
@@ -104,6 +105,7 @@ pub enum ViewportAction {
     NavigatePage { delta: i32, align: AlignOnOpen },
     JumpToPage { index: usize, align: AlignOnOpen },
     ToggleFullscreen,
+    CloseWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -286,6 +288,19 @@ impl ViewportController {
         self.align_content(AlignOnOpen::Center, now_ms);
     }
 
+    pub fn reset_transform(&mut self, now_ms: u64) {
+        self.rotation = Rotation::Deg0;
+        self.flip = FlipState::default();
+        self.recompute_zoom_for_mode();
+        self.align_content(AlignOnOpen::Center, now_ms);
+    }
+
+    pub fn rotate_180(&mut self, now_ms: u64) {
+        self.rotation = self.rotation.rotate_cw().rotate_cw();
+        self.recompute_zoom_for_mode();
+        self.align_content(AlignOnOpen::Center, now_ms);
+    }
+
     pub fn toggle_flip_horizontal(&mut self) {
         self.flip.horizontal = !self.flip.horizontal;
     }
@@ -381,6 +396,7 @@ impl ViewportController {
     ) -> ViewportAction {
         match action {
             DoubleClickAction::ToggleFullscreen => ViewportAction::ToggleFullscreen,
+            DoubleClickAction::CloseWindow => ViewportAction::CloseWindow,
             DoubleClickAction::ToggleFit100 => {
                 if matches!(self.zoom_mode, ZoomMode::Original100) || (self.zoom - 1.0).abs() < 0.01
                 {
@@ -416,13 +432,19 @@ impl ViewportController {
             return self.zoom_at_cursor(cursor_x, cursor_y, factor);
         }
 
+        let nav_delta = if mouse_cfg.invert_wheel_turn {
+            delta.saturating_neg()
+        } else {
+            delta
+        };
+
         if mouse_cfg.wheel_behavior == WheelBehavior::AlwaysTurnPage {
-            return self.accumulate_turn_page(delta);
+            return self.accumulate_turn_page(nav_delta);
         }
 
         let rect = self.content_rect();
         if rect.height <= self.viewport_h + EDGE_EPS_PX {
-            return self.accumulate_turn_page(delta);
+            return self.accumulate_turn_page(nav_delta);
         }
 
         self.smart_scroll_tall_image(
@@ -598,6 +620,7 @@ impl ViewportController {
                 .min(self.viewport_h / ch)
                 .clamp(MIN_ZOOM, MAX_ZOOM),
             ZoomMode::FitWidth => (self.viewport_w / cw).clamp(MIN_ZOOM, MAX_ZOOM),
+            ZoomMode::FitHeight => (self.viewport_h / ch).clamp(MIN_ZOOM, MAX_ZOOM),
             ZoomMode::Original100 => 1.0,
             ZoomMode::Custom(z) => z.clamp(MIN_ZOOM, MAX_ZOOM),
         };
