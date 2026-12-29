@@ -52,7 +52,7 @@ pub struct AppController {
     pub gpu_cache: GpuTextureCache,
     pub config: AppConfig,
     pub page_cache: PageCache,
-    pub preload_pool: PreloadPool,
+    pub preload_pool: Option<PreloadPool>,
     pub viewport: ViewportController,
 
     pub source: Option<Arc<dyn ImageSource>>,
@@ -87,13 +87,13 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(hwnd: HWND, dpi: f32) -> WinResult<Self> {
-        let gfx = GraphicsContext::new()?;
+        let mut gfx = GraphicsContext::new()?;
         let config = AppConfig::load_or_default();
         let hdr_active = config.performance.enable_hdr && gfx.is_hdr_supported_for_hwnd(hwnd);
         let target = WindowSwapTarget::create(&gfx, hwnd, dpi, hdr_active)?;
+        gfx.sync_max_tile_size(&target.dc);
         let fmts = UiTextFormats::new(&gfx.dwrite_factory)?;
         let page_cache = PageCache::new(config.cache_budget_bytes());
-        let preload_pool = PreloadPool::new(3, Some(make_decode_wake_cb(hwnd)));
         let mut viewport = ViewportController::new(target.width_px as f32, target.height_px as f32);
         apply_default_zoom_preset(&mut viewport, &config, 0);
 
@@ -105,7 +105,7 @@ impl AppController {
             gpu_cache: GpuTextureCache::new(16),
             config,
             page_cache,
-            preload_pool,
+            preload_pool: None,
             viewport,
             source: None,
             source_id: 0,
@@ -200,19 +200,25 @@ impl AppController {
         let Some(src) = &self.source else {
             return;
         };
-        let _gen = self.preload_pool.advance_generation();
         let opts = self.decode_options();
         let window = PreloadWindow {
             center: self.current_index,
             before: self.config.performance.preload_before,
             after: self.config.performance.preload_after,
         };
-        self.preload_pool
-            .schedule_window(self.source_id, src, window, opts, &self.page_cache);
+        let hwnd = self.hwnd;
+        let pool = self
+            .preload_pool
+            .get_or_insert_with(|| PreloadPool::new(3, Some(make_decode_wake_cb(hwnd))));
+        let _gen = pool.advance_generation();
+        pool.schedule_window(self.source_id, src, window, opts, &self.page_cache);
     }
 
     pub fn on_decode_ready(&mut self) {
-        let results = self.preload_pool.poll_results();
+        let Some(pool) = &mut self.preload_pool else {
+            return;
+        };
+        let results = pool.poll_results();
         if results.is_empty() {
             return;
         }
@@ -379,14 +385,14 @@ impl AppController {
         }
     }
 
-    pub fn toggle_settings_window(&mut self) {
+    pub fn toggle_settings_window(&mut self) -> Option<HWND> {
         if let Some(win) = self.settings_win.take() {
-            win.close_and_destroy();
-            return;
+            return Some(win.release_target_for_close(&self.gfx));
         }
         if let Ok(win) = SettingsWindow::open(self.hwnd, &self.gfx, &self.config, &self.fmts) {
             self.settings_win = Some(win);
         }
+        None
     }
 
     pub fn on_settings_config_changed(&mut self) {
@@ -718,7 +724,12 @@ impl AppController {
                     self.open_path(&dir);
                 }
             }
-            MenuCommand::OpenSettings => self.toggle_settings_window(),
+            MenuCommand::OpenSettings => {
+                if let Some(h) = self.toggle_settings_window() {
+                    // SAFETY: Destroying settings window cleanly; WM_DESTROY checks try_borrow_mut.
+                    let _d = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(h) };
+                }
+            }
             MenuCommand::ExitApp => unsafe { PostQuitMessage(0) },
             MenuCommand::RotateCw => {
                 self.viewport.rotate_cw(now);

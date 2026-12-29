@@ -233,11 +233,18 @@ impl SettingsWindow {
         apply_control_click(ctrl.id, self.hwnd, &mut self.active_tab, cfg)
     }
 
-    /// Destroys the HWND and drops the `WindowSwapTarget` (`SetTarget(None)` + Drop).
-    pub fn close_and_destroy(self) {
+    /// Detaches and drops `WindowSwapTarget` (`SetTarget(None)` + flush) and returns the `HWND`
+    /// so the caller can invoke `DestroyWindow` outside any `RefCell` borrow.
+    pub fn release_target_for_close(self, gfx: &GraphicsContext) -> HWND {
         let hwnd = self.hwnd;
-        // Drop `WindowSwapTarget` BEFORE destroying HWND so DXGI swap chain detaches cleanly.
         drop(self);
+        gfx.flush_deferred_releases();
+        hwnd
+    }
+
+    /// Destroys the HWND and drops the `WindowSwapTarget` (`SetTarget(None)` + flush).
+    pub fn close_and_destroy(self, gfx: &GraphicsContext) {
+        let hwnd = self.release_target_for_close(gfx);
         // SAFETY: Destroying owned window handle cleanly on UI thread.
         let _ok = unsafe { DestroyWindow(hwnd) };
     }

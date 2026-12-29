@@ -11,8 +11,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, ScreenToClient};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources,
@@ -52,11 +54,11 @@ thread_local! {
     static APP_STATE: RefCell<Option<AppController>> = const { RefCell::new(None) };
 }
 
-struct OleGuard;
-impl Drop for OleGuard {
+struct ComStaGuard;
+impl Drop for ComStaGuard {
     fn drop(&mut self) {
-        // SAFETY: Balances `OleInitialize` on the UI thread.
-        unsafe { OleUninitialize() };
+        // SAFETY: Balances `CoInitializeEx(STA)` on the UI thread.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -110,13 +112,20 @@ pub fn run_self_verify(bench_dir: &Path, archive_path: &Path, out_file: &Path) -
 
     let idle_mem = query_process_metrics();
     let flip = run_flip_and_archive_bench(bench_dir, archive_path, &idle_mem);
-    let (before_f5, after_f5) = run_f5_cycle_bench();
+    let (before_f5, after_1_f5, after_11_f5) = run_f5_cycle_bench();
 
     cleanup_app_state();
     // SAFETY: Destroying hidden benchmark window cleanly.
     let _d = unsafe { DestroyWindow(hwnd) };
 
-    let report = format_verify_report(cold_start_ms, &idle_mem, &flip, &before_f5, &after_f5);
+    let report = format_verify_report(
+        cold_start_ms,
+        &idle_mem,
+        &flip,
+        &before_f5,
+        &after_1_f5,
+        &after_11_f5,
+    );
     let _w = std::fs::write(out_file, report);
     Ok(())
 }
@@ -202,23 +211,34 @@ fn verify_archive_open(archive_path: &Path) -> usize {
     entries
 }
 
-fn run_f5_cycle_bench() -> (ProcessMetrics, ProcessMetrics) {
-    let before = query_process_metrics();
-    for _ in 0..10 {
-        with_app(|app| {
-            if let Ok(win) = SettingsWindow::open(app.hwnd, &app.gfx, &app.config, &app.fmts) {
-                app.settings_win = Some(win);
-            }
-        });
-        drain_messages_briefly(Duration::from_millis(15));
-        with_app(|app| {
-            if let Some(win) = app.settings_win.take() {
-                win.close_and_destroy();
-            }
-        });
-        drain_messages_briefly(Duration::from_millis(15));
+fn run_one_f5_cycle() {
+    with_app(|app| {
+        if let Ok(win) = SettingsWindow::open(app.hwnd, &app.gfx, &app.config, &app.fmts) {
+            app.settings_win = Some(win);
+        }
+    });
+    drain_messages_briefly(Duration::from_millis(15));
+    let close_hwnd = with_app(|app| {
+        app.settings_win
+            .take()
+            .map(|win| win.release_target_for_close(&app.gfx))
+    })
+    .flatten();
+    if let Some(h) = close_hwnd {
+        // SAFETY: Destroying settings HWND outside `APP_STATE` borrow avoids re-entrancy.
+        let _ok = unsafe { DestroyWindow(h) };
     }
-    (before, query_process_metrics())
+    drain_messages_briefly(Duration::from_millis(15));
+}
+
+fn run_f5_cycle_bench() -> (ProcessMetrics, ProcessMetrics, ProcessMetrics) {
+    let before = query_process_metrics();
+    run_one_f5_cycle();
+    let after_1 = query_process_metrics();
+    for _ in 0..10 {
+        run_one_f5_cycle();
+    }
+    (before, after_1, query_process_metrics())
 }
 
 fn format_verify_report(
@@ -226,7 +246,8 @@ fn format_verify_report(
     idle: &ProcessMetrics,
     flip: &FlipBenchStats,
     before_f5: &ProcessMetrics,
-    after_f5: &ProcessMetrics,
+    after_1_f5: &ProcessMetrics,
+    after_11_f5: &ProcessMetrics,
 ) -> String {
     format!(
         "cold_start_ms={cold_start_ms:.2}\n\
@@ -240,11 +261,14 @@ fn format_verify_report(
          tall_image_tiles={}\n\
          archive_entries={}\n\
          f5_before_private_mb={:.2}\n\
-         f5_after_private_mb={:.2}\n\
+         f5_after1_private_mb={:.2}\n\
+         f5_after11_private_mb={:.2}\n\
          f5_before_gdi={}\n\
-         f5_after_gdi={}\n\
+         f5_after1_gdi={}\n\
+         f5_after11_gdi={}\n\
          f5_before_user={}\n\
-         f5_after_user={}\n",
+         f5_after1_user={}\n\
+         f5_after11_user={}\n",
         bytes_to_mb(idle.private_bytes),
         bytes_to_mb(idle.working_set_bytes),
         flip.flip_ms,
@@ -255,11 +279,14 @@ fn format_verify_report(
         flip.tile_count_seen,
         flip.archive_entries,
         bytes_to_mb(before_f5.private_bytes),
-        bytes_to_mb(after_f5.private_bytes),
+        bytes_to_mb(after_1_f5.private_bytes),
+        bytes_to_mb(after_11_f5.private_bytes),
         before_f5.gdi_handles,
-        after_f5.gdi_handles,
+        after_1_f5.gdi_handles,
+        after_11_f5.gdi_handles,
         before_f5.user_handles,
-        after_f5.user_handles,
+        after_1_f5.user_handles,
+        after_11_f5.user_handles,
     )
 }
 
@@ -330,14 +357,14 @@ fn wait_for_current_decode(timeout: Duration) {
     }
 }
 
-fn init_ui_thread_platform() -> OleGuard {
-    // SAFETY: Enabling Per-Monitor V2 HiDPI awareness and STA OLE on the UI thread.
+fn init_ui_thread_platform() -> ComStaGuard {
+    // SAFETY: Enabling Per-Monitor V2 HiDPI awareness and lightweight STA COM on the UI thread.
     unsafe {
         let _dpi = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ole = OleInitialize(None);
+        let _com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     }
     set_settings_forwarder(forward_settings_msg);
-    OleGuard
+    ComStaGuard
 }
 
 fn create_main_window(visible: bool) -> WinResult<HWND> {
@@ -409,7 +436,7 @@ fn cleanup_app_state() {
         if let Some(mut ctrl) = slot.borrow_mut().take()
             && let Some(win) = ctrl.settings_win.take()
         {
-            win.close_and_destroy();
+            win.close_and_destroy(&ctrl.gfx);
         }
     });
 }
@@ -472,11 +499,16 @@ unsafe fn forward_settings_msg(
             Some(LRESULT(0))
         }
         WM_CLOSE | WM_KEYDOWN if msg == WM_CLOSE || wparam.0 == VK_ESCAPE.0 as usize => {
-            with_app(|app| {
-                if let Some(win) = app.settings_win.take() {
-                    win.close_and_destroy();
-                }
-            });
+            let close_hwnd = with_app(|app| {
+                app.settings_win
+                    .take()
+                    .map(|win| win.release_target_for_close(&app.gfx))
+            })
+            .flatten();
+            if let Some(h) = close_hwnd {
+                // SAFETY: Destroying owned settings window outside `APP_STATE` borrow.
+                let _ok = unsafe { DestroyWindow(h) };
+            }
             Some(LRESULT(0))
         }
         WM_DESTROY => {
@@ -842,6 +874,14 @@ fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
 
 fn handle_key_down(hwnd: HWND, vk: u16) {
     let ctrl = is_key_down(VK_CONTROL.0);
+    if vk == VK_F5.0 {
+        let close_hwnd = with_app(AppController::toggle_settings_window).flatten();
+        if let Some(h) = close_hwnd {
+            // SAFETY: Destroying settings HWND cleanly outside `APP_STATE` borrow.
+            let _d = unsafe { DestroyWindow(h) };
+        }
+        return;
+    }
     with_app(|app| {
         if ctrl && vk == b'O' as u16 {
             if let Some(p) = pick_open_file(hwnd) {
@@ -912,7 +952,6 @@ fn dispatch_zoom_or_tool_key(app: &mut AppController, vk: u16) {
             app.invalidate();
         }
         k if k == VK_DELETE.0 => app.delete_current_to_recycle_bin(),
-        k if k == VK_F5.0 => app.toggle_settings_window(),
         _ => {}
     }
 }

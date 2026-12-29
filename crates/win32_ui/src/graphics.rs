@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+    D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
@@ -26,10 +26,11 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGIOutput6, IDXGISurface,
-    IDXGISwapChain1, IDXGISwapChain3,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_MWA_NO_ALT_ENTER,
+    DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory2,
+    IDXGIFactory6, IDXGIOutput6, IDXGISurface, IDXGISwapChain1, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -90,6 +91,26 @@ impl GraphicsContext {
         Ok(())
     }
 
+    /// Flushes D3D11/D2D1 deferred destruction queues immediately so a closed secondary window
+    /// (such as `F5` settings) releases its SwapChain and GDI/USER resources without leaking.
+    pub fn flush_deferred_releases(&self) {
+        // SAFETY: Flushing immediate context and clearing idle D2D caches on the UI thread.
+        unsafe {
+            self.d2d_device.ClearResources(0);
+            if let Ok(ctx) = self.d3d_device.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+        }
+    }
+
+    /// Updates `max_tile_size` from a live `ID2D1DeviceContext` without allocating a probe context.
+    pub fn sync_max_tile_size(&mut self, dc: &ID2D1DeviceContext) {
+        // SAFETY: Valid Direct2D DeviceContext query.
+        let hw_max = unsafe { dc.GetMaximumBitmapSize() };
+        self.max_tile_size = hw_max.clamp(2048, MAX_TILE_EDGE_PX);
+    }
+
     /// Detects whether the monitor currently hosting `hwnd` has Windows HDR (BT.2020 PQ) active.
     #[must_use]
     pub fn is_hdr_supported_for_hwnd(&self, hwnd: HWND) -> bool {
@@ -126,75 +147,65 @@ impl GraphicsContext {
 fn create_gpu_device_bundle(
     d2d_factory: &ID2D1Factory1,
 ) -> WinResult<(ID3D11Device, IDXGIFactory2, ID2D1Device, u32)> {
-    let d3d_device = create_d3d11_device()?;
+    // SAFETY: Creating DXGI factory to prefer the already-awake low-power iGPU on hybrid laptops.
+    let dxgi_factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))? };
+    let d3d_device = create_d3d11_device(&dxgi_factory)?;
     let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-    // SAFETY: Valid DXGI device yields its parent adapter and DXGI factory.
-    let dxgi_factory: IDXGIFactory2 = unsafe {
-        let adapter = dxgi_device.GetAdapter()?;
-        adapter.GetParent()?
-    };
     // SAFETY: Creating Direct2D 1.1 device bound to the D3D11 DXGI device.
     let d2d_device = unsafe { d2d_factory.CreateDevice(&dxgi_device)? };
 
-    // Query GPU max texture size once and clamp to 8192px per Requirement #5.
-    let probe_dc =
-        // SAFETY: Temporary device context to query `GetMaximumBitmapSize`.
-        unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
-    // SAFETY: Valid device context query.
-    let hw_max = unsafe { probe_dc.GetMaximumBitmapSize() };
-    let max_tile_size = hw_max.clamp(2048, MAX_TILE_EDGE_PX);
-    drop(probe_dc);
-
-    Ok((d3d_device, dxgi_factory, d2d_device, max_tile_size))
+    Ok((d3d_device, dxgi_factory, d2d_device, MAX_TILE_EDGE_PX))
 }
 
-fn create_d3d11_device() -> WinResult<ID3D11Device> {
+fn create_d3d11_device(dxgi_factory: &IDXGIFactory2) -> WinResult<ID3D11Device> {
+    // Prefer the minimum-power integrated GPU so hybrid laptops don't cold-wake a sleeping dGPU.
+    if let Ok(factory6) = dxgi_factory.cast::<IDXGIFactory6>()
+        && let Ok(adapter1) =
+            // SAFETY: Standard DXGI 1.6 GPU preference enumeration.
+            unsafe {
+                factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    0,
+                    DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                )
+            }
+        && let Ok(adapter) = adapter1.cast::<IDXGIAdapter>()
+        && let Ok(dev) = try_create_d3d11(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN)
+    {
+        return Ok(dev);
+    }
+
+    if let Ok(dev) = try_create_d3d11(None, D3D_DRIVER_TYPE_HARDWARE) {
+        return Ok(dev);
+    }
+    try_create_d3d11(None, D3D_DRIVER_TYPE_WARP)
+}
+
+fn try_create_d3d11(
+    adapter: Option<&IDXGIAdapter>,
+    driver: D3D_DRIVER_TYPE,
+) -> WinResult<ID3D11Device> {
     let levels = [
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
         D3D_FEATURE_LEVEL_10_1,
         D3D_FEATURE_LEVEL_10_0,
     ];
-    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-
     let mut device: Option<ID3D11Device> = None;
-    // SAFETY: Hardware D3D11 device creation with BGRA support for Direct2D interop.
-    let hw_res = unsafe {
+    // SAFETY: Standard D3D11 device creation with BGRA support for Direct2D interop.
+    unsafe {
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter,
+            driver,
             HMODULE::default(),
-            flags,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&levels),
             D3D11_SDK_VERSION,
             Some(&mut device),
             None,
             None,
-        )
-    };
-    if hw_res.is_ok()
-        && let Some(dev) = device
-    {
-        return Ok(dev);
-    }
-
-    // Fallback to WARP software rasterizer if no hardware D3D11 adapter is available.
-    let mut warp_dev: Option<ID3D11Device> = None;
-    // SAFETY: Standard WARP fallback device creation.
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_WARP,
-            HMODULE::default(),
-            flags,
-            Some(&levels),
-            D3D11_SDK_VERSION,
-            Some(&mut warp_dev),
-            None,
-            None,
         )?;
     }
-    warp_dev.ok_or_else(WinError::from_thread)
+    device.ok_or_else(WinError::from_thread)
 }
 
 /// Per-window DXGI Flip-Model SwapChain + Direct2D DeviceContext target.
