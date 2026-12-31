@@ -45,7 +45,7 @@ fn main() {
 }
 
 fn build_rc_script(ico_path: &Path, manifest_path: &Path) -> String {
-    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.2.1".to_owned());
+    let ver = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_owned());
     let mut parts = ver
         .split('.')
         .map(|s| s.parse::<u16>().unwrap_or(0))
