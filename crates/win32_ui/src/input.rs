@@ -5,8 +5,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
-    VK_F5, VK_INSERT, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_F5, VK_INSERT, VK_LEFT, VK_MENU, VK_MULTIPLY, VK_NEXT, VK_OEM_4, VK_OEM_6, VK_OEM_MINUS,
+    VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, PostQuitMessage, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
@@ -324,6 +324,8 @@ fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16) -> bool {
         return true;
     }
     match vk {
+        k if k == VK_OEM_4.0 => app.switch_adjacent_source(-1),
+        k if k == VK_OEM_6.0 => app.switch_adjacent_source(1),
         k if k == b'1' as u16 => app.set_view_mode(ViewMode::Single),
         k if k == b'2' as u16 => app.set_view_mode(ViewMode::DoubleRtl {
             cover_alone: app.config.view.double_page_cover_alone,

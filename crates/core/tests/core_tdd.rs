@@ -10,7 +10,9 @@ use swiftview_core::decoder::{
     DecodeOptions, DecodedFrame, DecodedImage, ExifSummary, HybridDecoder, ImageDecoder,
     PixelFormat, WicContext,
 };
-use swiftview_core::source::{ImageSource, SourceError, SourceKind, open_source};
+use swiftview_core::source::{
+    ImageSource, SourceError, SourceKind, find_adjacent_source, open_source,
+};
 use swiftview_core::viewport::{
     AlignOnOpen, EdgeLatch, StripLayout, ViewMode, ViewportAction, ViewportController, WHEEL_DELTA,
     ZoomMode, compute_spread, step_page,
@@ -576,4 +578,67 @@ fn preload_pool_generation_cancels_stale_jobs() {
 
     assert!(got_page_23);
     assert!(pool.cancelled_count() > 0);
+}
+
+#[test]
+fn adjacent_source_natural_sort_skips_empty_and_hidden() {
+    let temp = TempDirGuard::new("sv_adj").unwrap();
+    let root = temp.path();
+    let png = make_png_bytes(4, 4, [10, 20, 30, 255]).unwrap();
+
+    // Folders: ch1 (valid), ch2_empty (no images), .hidden (ignored), ch10 (valid).
+    let ch1 = root.join("ch1");
+    let ch2_empty = root.join("ch2_empty");
+    let hidden = root.join(".hidden_ch");
+    let ch10 = root.join("ch10");
+    for d in [&ch1, &ch2_empty, &hidden, &ch10] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(ch1.join("01.png"), &png).unwrap();
+    fs::write(ch2_empty.join("notes.txt"), b"no images here").unwrap();
+    fs::write(hidden.join("01.png"), &png).unwrap();
+    fs::write(ch10.join("01.png"), &png).unwrap();
+
+    // Valid CBZ archive sorted naturally between ch1 and ch10: ch3.cbz.
+    let ch3_cbz = root.join("ch3.cbz");
+    {
+        let file = File::create(&ch3_cbz).unwrap();
+        let mut zip_w = zip::ZipWriter::new(file);
+        zip_w
+            .start_file("01.png", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip_w.write_all(&png).unwrap();
+        zip_w.finish().unwrap();
+    }
+
+    // Empty CBZ archive between ch3 and ch10 should be skipped.
+    let ch4_empty_cbz = root.join("ch4_empty.cbz");
+    {
+        let file = File::create(&ch4_empty_cbz).unwrap();
+        let mut zip_w = zip::ZipWriter::new(file);
+        zip_w
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip_w.write_all(b"empty").unwrap();
+        zip_w.finish().unwrap();
+    }
+
+    // Forward from ch1 -> skips ch2_empty -> lands on ch3.cbz.
+    assert_eq!(find_adjacent_source(&ch1, 1, true), Some(ch3_cbz.clone()));
+    // Forward from ch3.cbz -> skips ch4_empty.cbz -> lands on ch10.
+    assert_eq!(find_adjacent_source(&ch3_cbz, 1, true), Some(ch10.clone()));
+    // Forward past ch10 -> None.
+    assert_eq!(find_adjacent_source(&ch10, 1, true), None);
+    // Backward from ch10 -> skips ch4_empty.cbz -> lands on ch3.cbz.
+    assert_eq!(find_adjacent_source(&ch10, -1, true), Some(ch3_cbz.clone()));
+    // Backward from ch3.cbz -> skips ch2_empty -> lands on ch1.
+    assert_eq!(find_adjacent_source(&ch3_cbz, -1, true), Some(ch1.clone()));
+    // Backward before ch1 -> None (must not land on .hidden_ch).
+    assert_eq!(find_adjacent_source(&ch1, -1, true), None);
+
+    // Archives disabled: ch1 -> ch10 directly.
+    assert_eq!(find_adjacent_source(&ch1, 1, false), Some(ch10.clone()));
+    assert_eq!(find_adjacent_source(&ch10, -1, false), Some(ch1.clone()));
+    // Delta 0 -> None.
+    assert_eq!(find_adjacent_source(&ch1, 0, true), None);
 }

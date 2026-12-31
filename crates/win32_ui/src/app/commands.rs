@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use swiftview_core::config::{MiddleClickAction, SortOrder};
-use swiftview_core::source::MemorySource;
+use swiftview_core::source::{MemorySource, SourceKind, find_adjacent_source};
 use swiftview_core::viewport::{AlignOnOpen, ViewMode, ZoomMode};
 use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, KillTimer, PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SetTimer,
@@ -411,6 +411,8 @@ impl AppController {
             }
             MenuCommand::SetAsWallpaper => self.set_current_as_wallpaper(),
             MenuCommand::QuickCopyFirst => self.copy_current_to_folder(0),
+            MenuCommand::PrevSiblingSource => self.switch_adjacent_source(-1),
+            MenuCommand::NextSiblingSource => self.switch_adjacent_source(1),
             MenuCommand::MoveToRecycleBin => self.delete_current_to_recycle_bin(),
             MenuCommand::AddCopyFolder => {
                 if let Some(folder) = pick_folder(self.hwnd) {
@@ -579,6 +581,43 @@ impl AppController {
             Ok(()) => self.show_toast(format!("已複製至 {dest_dir}")),
             Err(e) => self.show_toast(format!("複製失敗：{e}")),
         }
+    }
+
+    pub fn switch_adjacent_source(&mut self, delta: i32) {
+        let Some(src) = &self.source else {
+            self.show_toast("尚未開啟任何資料夾或壓縮檔");
+            return;
+        };
+        if src.kind() == SourceKind::Memory {
+            self.show_toast("剪貼簿影像沒有相鄰的資料夾或壓縮檔");
+            return;
+        }
+        let current = src.container_path().to_path_buf();
+        let has_parent = current.parent().is_some_and(|p| !p.as_os_str().is_empty());
+        if !has_parent {
+            self.show_toast("目前項目沒有上層資料夾");
+            return;
+        }
+        let Some(target) = find_adjacent_source(&current, delta, self.config.files.enable_archives)
+        else {
+            self.show_toast(if delta > 0 {
+                "已經是最後一個資料夾／壓縮檔"
+            } else {
+                "已經是第一個資料夾／壓縮檔"
+            });
+            return;
+        };
+        let label = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map_or_else(|| target.display().to_string(), str::to_owned);
+        self.open_path(&target);
+        let prefix = if delta > 0 {
+            "下一個資料夾／壓縮檔"
+        } else {
+            "上一個資料夾／壓縮檔"
+        };
+        self.show_toast(format!("{prefix}：{label}"));
     }
 
     fn reveal_current_in_explorer(&self) {

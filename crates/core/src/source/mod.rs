@@ -2,7 +2,10 @@ pub mod folder;
 pub mod natural_sort;
 pub mod rar;
 pub mod sevenz_src;
+pub mod sibling;
 pub mod zip_src;
+
+pub use self::sibling::find_adjacent_source;
 
 use std::path::{Path, PathBuf};
 

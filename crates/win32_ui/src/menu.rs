@@ -69,6 +69,8 @@ pub enum MenuCommand {
     OpenExternal = 1406,
     SetAsWallpaper = 1407,
     QuickCopyFirst = 1408,
+    PrevSiblingSource = 1409,
+    NextSiblingSource = 1410,
     MoveToRecycleBin = 1403,
     ToggleSlideshow = 1501,
     AddCopyFolder = 1600,
@@ -438,6 +440,16 @@ pub fn show_file_menu(hwnd: HWND, cfg: &AppConfig) -> Option<MenuSelection> {
     let mut items: Vec<(u32, String, bool, bool)> = vec![
         menu_item(MenuCommand::OpenFile, "開啟檔案... (Ctrl+O)", false),
         menu_item(MenuCommand::OpenFolder, "開啟資料夾...", false),
+        menu_item(
+            MenuCommand::PrevSiblingSource,
+            "上一個資料夾／壓縮檔 ([)",
+            false,
+        ),
+        menu_item(
+            MenuCommand::NextSiblingSource,
+            "下一個資料夾／壓縮檔 (])",
+            false,
+        ),
         menu_item(MenuCommand::PasteImage, "從剪貼簿貼上影像 (Ctrl+V)", false),
         sep_item(),
     ];
@@ -642,6 +654,8 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
         1406 => MenuCommand::OpenExternal,
         1407 => MenuCommand::SetAsWallpaper,
         1408 => MenuCommand::QuickCopyFirst,
+        1409 => MenuCommand::PrevSiblingSource,
+        1410 => MenuCommand::NextSiblingSource,
         1403 => MenuCommand::MoveToRecycleBin,
         1501 => MenuCommand::ToggleSlideshow,
         1600 => MenuCommand::AddCopyFolder,

@@ -33,13 +33,14 @@ const ASSOC_ROWS: [(&str, &str, bool); 14] = [
     ("rar / cbr", "動態載入 UnRAR64.dll", false),
 ];
 
-const KEYBOARD_ROWS: [(&str, &str, &str); 11] = [
+const KEYBOARD_ROWS: [(&str, &str, &str); 12] = [
     ("快速鍵", "分類", "功能說明"),
     (
         "← / → / Space / Backspace",
         "翻頁",
         "上一張 / 下一張（PgUp / PgDn 同效）",
     ),
+    ("[ / ]", "來源", "切換至上一個 / 下一個同層資料夾或壓縮檔"),
     (
         "1 / 2 / 3 / 5",
         "檢視",
