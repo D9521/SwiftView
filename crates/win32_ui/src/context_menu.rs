@@ -16,6 +16,11 @@ const SUB_W_DIP: f32 = 196.0;
 const ICON_BAR_H_DIP: f32 = 44.0;
 const ROW_H_DIP: f32 = 28.0;
 const SEP_H_DIP: f32 = 9.0;
+const ROW_INSET_X_DIP: f32 = 5.0;
+const SUBMENU_OVERLAP_DIP: f32 = 2.0;
+const AIM_APEX_BACKSET_DIP: f32 = 6.0;
+const AIM_MARGIN_Y_DIP: f32 = 8.0;
+const AIM_RETREAT_TOLERANCE_DIP: f32 = 1.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmenuKind {
@@ -64,6 +69,65 @@ pub struct ContextMenuContext {
     pub sort_order: SortOrder,
 }
 
+struct OpenSubmenu {
+    kind: SubmenuKind,
+    rect: RectF,
+    rows: Vec<(MenuRow, RectF)>,
+    hovered: Option<usize>,
+    parent_row_rect: RectF,
+    on_right: bool,
+    aim_origin: Option<(f32, f32)>,
+}
+
+impl OpenSubmenu {
+    fn in_bridge(&self, main_rect: RectF, x_dip: f32, y_dip: f32) -> bool {
+        let (min_x, max_x) = if self.on_right {
+            (main_rect.right() - ROW_INSET_X_DIP, self.rect.x)
+        } else {
+            (self.rect.right(), main_rect.x + ROW_INSET_X_DIP)
+        };
+        if min_x > max_x {
+            return false;
+        }
+        let min_y = self.rect.y.min(self.parent_row_rect.y);
+        let max_y = self.rect.bottom().max(self.parent_row_rect.bottom());
+        x_dip >= min_x && x_dip <= max_x && y_dip >= min_y && y_dip <= max_y
+    }
+
+    fn in_aim_triangle(&self, x_dip: f32, y_dip: f32) -> bool {
+        let Some((origin_x, origin_y)) = self.aim_origin else {
+            return false;
+        };
+        let (near_x, apex_x, within_x) = if self.on_right {
+            let near = self.rect.x;
+            let apex = origin_x - AIM_APEX_BACKSET_DIP;
+            let ok = x_dip >= origin_x - AIM_RETREAT_TOLERANCE_DIP && x_dip <= near;
+            (near, apex, ok)
+        } else {
+            let near = self.rect.right();
+            let apex = origin_x + AIM_APEX_BACKSET_DIP;
+            let ok = x_dip <= origin_x + AIM_RETREAT_TOLERANCE_DIP && x_dip >= near;
+            (near, apex, ok)
+        };
+        if !within_x {
+            return false;
+        }
+        let span_x = near_x - apex_x;
+        if span_x.abs() <= f32::EPSILON {
+            return false;
+        }
+        let t = (x_dip - apex_x) / span_x;
+        if !(0.0..=1.0).contains(&t) {
+            return false;
+        }
+        let top_y = self.rect.y - AIM_MARGIN_Y_DIP;
+        let bot_y = self.rect.bottom() + AIM_MARGIN_Y_DIP;
+        let min_y = origin_y + (top_y - origin_y) * t;
+        let max_y = origin_y + (bot_y - origin_y) * t;
+        y_dip >= min_y && y_dip <= max_y
+    }
+}
+
 /// Active floating Direct2D dark context menu state.
 pub struct DarkContextMenu {
     pub anchor_dip: (f32, f32),
@@ -72,12 +136,15 @@ pub struct DarkContextMenu {
     rows: Vec<(MenuRow, RectF)>,
     hovered_icon: Option<usize>,
     hovered_row: Option<usize>,
-    open_submenu: Option<SubmenuKind>,
-    sub_rect: Option<RectF>,
-    sub_rows: Vec<(MenuRow, RectF)>,
-    hovered_sub: Option<usize>,
+    submenu: Option<OpenSubmenu>,
     ctx: ContextMenuContext,
 }
+
+type HoverSnapshot = (
+    Option<usize>,
+    Option<usize>,
+    Option<(SubmenuKind, Option<usize>)>,
+);
 
 impl DarkContextMenu {
     #[must_use]
@@ -90,16 +157,7 @@ impl DarkContextMenu {
     ) -> Self {
         let icon_specs = build_icon_bar_specs(ctx);
         let row_specs = build_main_rows(ctx);
-        let body_h: f32 = row_specs
-            .iter()
-            .map(|r| {
-                if matches!(r, MenuRow::Separator) {
-                    SEP_H_DIP
-                } else {
-                    ROW_H_DIP
-                }
-            })
-            .sum();
+        let body_h: f32 = row_specs.iter().map(row_height).sum();
         let total_h = ICON_BAR_H_DIP + 1.0 + body_h + 10.0;
 
         let x = anchor_dip
@@ -131,9 +189,9 @@ impl DarkContextMenu {
 
         let rows = layout_menu_rows(
             row_specs,
-            x + 5.0,
+            x + ROW_INSET_X_DIP,
             y + ICON_BAR_H_DIP + 5.0,
-            MENU_W_DIP - 10.0,
+            MENU_W_DIP - ROW_INSET_X_DIP * 2.0,
         );
         Self {
             anchor_dip,
@@ -142,92 +200,125 @@ impl DarkContextMenu {
             rows,
             hovered_icon: None,
             hovered_row: None,
-            open_submenu: None,
-            sub_rect: None,
-            sub_rows: Vec::new(),
-            hovered_sub: None,
+            submenu: None,
             ctx,
         }
     }
 
     #[must_use]
     pub fn contains(&self, x_dip: f32, y_dip: f32) -> bool {
-        self.rect.contains(x_dip, y_dip) || self.sub_rect.is_some_and(|r| r.contains(x_dip, y_dip))
+        self.rect.contains(x_dip, y_dip)
+            || self
+                .submenu
+                .as_ref()
+                .is_some_and(|sub| sub.rect.contains(x_dip, y_dip))
     }
 
     /// Updates hover state and flyout submenu. Returns `true` when repaint is needed.
     pub fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32, win_w: f32, win_h: f32) -> bool {
-        let prev = (
+        let prev = self.hover_snapshot();
+        self.update_hover(x_dip, y_dip, win_w, win_h);
+        prev != self.hover_snapshot()
+    }
+
+    fn hover_snapshot(&self) -> HoverSnapshot {
+        (
             self.hovered_icon,
             self.hovered_row,
-            self.hovered_sub,
-            self.open_submenu,
-        );
+            self.submenu.as_ref().map(|sub| (sub.kind, sub.hovered)),
+        )
+    }
 
-        if let Some(sr) = self.sub_rect
-            && sr.contains(x_dip, y_dip)
+    fn update_hover(&mut self, x_dip: f32, y_dip: f32, win_w: f32, win_h: f32) {
+        if let Some(sub) = &mut self.submenu
+            && sub.rect.contains(x_dip, y_dip)
         {
-            self.hovered_sub = self
-                .sub_rows
-                .iter()
-                .position(|(r, rc)| !matches!(r, MenuRow::Separator) && rc.contains(x_dip, y_dip));
-            return prev
-                != (
-                    self.hovered_icon,
-                    self.hovered_row,
-                    self.hovered_sub,
-                    self.open_submenu,
-                );
+            // Arriving inside the flyout ends the diagonal corridor so moving back out
+            // onto an unrelated main row dismisses the submenu promptly.
+            sub.aim_origin = None;
+            sub.hovered = hit_test_rows(&sub.rows, x_dip, y_dip);
+            self.hovered_icon = None;
+            self.hovered_row = None;
+            return;
         }
 
-        self.hovered_sub = None;
-        self.hovered_icon = self
+        if let Some(sub) = &mut self.submenu {
+            sub.hovered = None;
+        }
+
+        let icon_hit = self
             .icons
             .iter()
             .position(|(_, rc)| rc.contains(x_dip, y_dip));
-        self.hovered_row = self
-            .rows
-            .iter()
-            .position(|(r, rc)| !matches!(r, MenuRow::Separator) && rc.contains(x_dip, y_dip));
+        if icon_hit.is_some() {
+            self.hovered_icon = icon_hit;
+            self.hovered_row = None;
+            self.submenu = None;
+            return;
+        }
+        self.hovered_icon = None;
 
-        if let Some(idx) = self.hovered_row
-            && let Some((MenuRow::Submenu { kind, .. }, row_rc)) = self.rows.get(idx)
-        {
-            let kind = *kind;
-            let row_y = row_rc.y;
-            if self.open_submenu != Some(kind) {
-                self.open_flyout(kind, row_y, win_w, win_h);
-            }
-        } else if self.rect.contains(x_dip, y_dip) {
-            self.open_submenu = None;
-            self.sub_rect = None;
-            self.sub_rows.clear();
+        let row_hit = hit_test_rows(&self.rows, x_dip, y_dip);
+        if self.refresh_active_parent_hover(row_hit, x_dip, y_dip) {
+            return;
+        }
+        if self.is_protected_by_submenu_corridor(x_dip, y_dip) {
+            self.hovered_row = None;
+            return;
         }
 
-        prev != (
-            self.hovered_icon,
-            self.hovered_row,
-            self.hovered_sub,
-            self.open_submenu,
-        )
+        self.hovered_row = row_hit;
+        if let Some(idx) = row_hit {
+            if let Some((MenuRow::Submenu { kind, .. }, row_rc)) = self.rows.get(idx) {
+                let (kind, row_rc) = (*kind, *row_rc);
+                self.open_flyout(kind, row_rc, (x_dip, y_dip), win_w, win_h);
+            } else {
+                self.submenu = None;
+            }
+            return;
+        }
+
+        if !self.rect.contains(x_dip, y_dip) {
+            self.submenu = None;
+        }
+    }
+
+    fn refresh_active_parent_hover(
+        &mut self,
+        row_hit: Option<usize>,
+        x_dip: f32,
+        y_dip: f32,
+    ) -> bool {
+        let Some(idx) = row_hit else {
+            return false;
+        };
+        let Some((MenuRow::Submenu { kind, .. }, _)) = self.rows.get(idx) else {
+            return false;
+        };
+        let Some(sub) = &mut self.submenu else {
+            return false;
+        };
+        if sub.kind != *kind {
+            return false;
+        }
+        self.hovered_row = Some(idx);
+        sub.aim_origin = Some((x_dip, y_dip));
+        true
+    }
+
+    fn is_protected_by_submenu_corridor(&self, x_dip: f32, y_dip: f32) -> bool {
+        self.submenu.as_ref().is_some_and(|sub| {
+            sub.in_bridge(self.rect, x_dip, y_dip) || sub.in_aim_triangle(x_dip, y_dip)
+        })
     }
 
     /// Resolves a click. Returns `Some(cmd)` if an enabled item was clicked.
     #[must_use]
     pub fn on_click(&self, x_dip: f32, y_dip: f32) -> Option<MenuCommand> {
-        if let Some(sr) = self.sub_rect
-            && sr.contains(x_dip, y_dip)
+        if let Some(sub) = &self.submenu
+            && sub.rect.contains(x_dip, y_dip)
         {
-            for (row, rc) in &self.sub_rows {
-                if let MenuRow::Action {
-                    cmd, enabled: true, ..
-                } = row
-                    && rc.contains(x_dip, y_dip)
-                {
-                    return Some(*cmd);
-                }
-            }
-            return None;
+            return click_rows(&sub.rows, x_dip, y_dip);
         }
 
         for (item, rc) in &self.icons {
@@ -235,16 +326,7 @@ impl DarkContextMenu {
                 return Some(item.cmd);
             }
         }
-        for (row, rc) in &self.rows {
-            if let MenuRow::Action {
-                cmd, enabled: true, ..
-            } = row
-                && rc.contains(x_dip, y_dip)
-            {
-                return Some(*cmd);
-            }
-        }
-        None
+        click_rows(&self.rows, x_dip, y_dip)
     }
 
     pub fn draw(&self, p: &UiPainter<'_>, fmts: &UiTextFormats) {
@@ -274,49 +356,76 @@ impl DarkContextMenu {
             COLOR_DIVIDER,
         );
 
-        draw_rows(p, fmts, &self.rows, self.hovered_row, self.open_submenu);
+        let open_kind = self.submenu.as_ref().map(|sub| sub.kind);
+        draw_rows(p, fmts, &self.rows, self.hovered_row, open_kind);
 
-        if let Some(sr) = self.sub_rect {
-            draw_panel(p, sr);
-            draw_rows(p, fmts, &self.sub_rows, self.hovered_sub, None);
+        if let Some(sub) = &self.submenu {
+            draw_panel(p, sub.rect);
+            draw_rows(p, fmts, &sub.rows, sub.hovered, None);
         }
     }
 
-    fn open_flyout(&mut self, kind: SubmenuKind, row_y: f32, win_w: f32, win_h: f32) {
+    fn open_flyout(
+        &mut self,
+        kind: SubmenuKind,
+        parent_row_rect: RectF,
+        cursor_dip: (f32, f32),
+        win_w: f32,
+        win_h: f32,
+    ) {
         let specs = build_submenu_rows(kind, self.ctx);
-        let h: f32 = specs
-            .iter()
-            .map(|r| {
-                if matches!(r, MenuRow::Separator) {
-                    SEP_H_DIP
-                } else {
-                    ROW_H_DIP
-                }
-            })
-            .sum::<f32>()
-            + 10.0;
-        let x = if self.rect.right() + SUB_W_DIP + 6.0 <= win_w {
-            self.rect.right() - 2.0
+        let h: f32 = specs.iter().map(row_height).sum::<f32>() + 10.0;
+        let on_right = self.rect.right() + SUB_W_DIP + 6.0 <= win_w;
+        let x = if on_right {
+            self.rect.right() - SUBMENU_OVERLAP_DIP
         } else {
-            (self.rect.x - SUB_W_DIP + 2.0).max(6.0)
+            (self.rect.x - SUB_W_DIP + SUBMENU_OVERLAP_DIP).max(6.0)
         };
-        let y = (row_y - 4.0).min((win_h - h - 8.0).max(6.0)).max(6.0);
-        let mut cy = y + 5.0;
-        let mut built = Vec::with_capacity(specs.len());
-        for r in specs {
-            let rh = if matches!(r, MenuRow::Separator) {
-                SEP_H_DIP
-            } else {
-                ROW_H_DIP
-            };
-            built.push((r, RectF::new(x + 5.0, cy, SUB_W_DIP - 10.0, rh)));
-            cy += rh;
-        }
-        self.open_submenu = Some(kind);
-        self.sub_rect = Some(RectF::new(x, y, SUB_W_DIP, h));
-        self.sub_rows = built;
-        self.hovered_sub = None;
+        let y = (parent_row_rect.y - 4.0)
+            .min((win_h - h - 8.0).max(6.0))
+            .max(6.0);
+        let rows = layout_menu_rows(
+            specs,
+            x + ROW_INSET_X_DIP,
+            y + 5.0,
+            SUB_W_DIP - ROW_INSET_X_DIP * 2.0,
+        );
+        self.submenu = Some(OpenSubmenu {
+            kind,
+            rect: RectF::new(x, y, SUB_W_DIP, h),
+            rows,
+            hovered: None,
+            parent_row_rect,
+            on_right,
+            aim_origin: Some(cursor_dip),
+        });
     }
+}
+
+fn row_height(row: &MenuRow) -> f32 {
+    if matches!(row, MenuRow::Separator) {
+        SEP_H_DIP
+    } else {
+        ROW_H_DIP
+    }
+}
+
+fn hit_test_rows(rows: &[(MenuRow, RectF)], x_dip: f32, y_dip: f32) -> Option<usize> {
+    rows.iter()
+        .position(|(r, rc)| !matches!(r, MenuRow::Separator) && rc.contains(x_dip, y_dip))
+}
+
+fn click_rows(rows: &[(MenuRow, RectF)], x_dip: f32, y_dip: f32) -> Option<MenuCommand> {
+    for (row, rc) in rows {
+        if let MenuRow::Action {
+            cmd, enabled: true, ..
+        } = row
+            && rc.contains(x_dip, y_dip)
+        {
+            return Some(*cmd);
+        }
+    }
+    None
 }
 
 fn draw_panel(p: &UiPainter<'_>, r: RectF) {
@@ -368,11 +477,7 @@ fn layout_menu_rows(specs: Vec<MenuRow>, x: f32, start_y: f32, w: f32) -> Vec<(M
     let mut rows = Vec::with_capacity(specs.len());
     let mut cy = start_y;
     for row in specs {
-        let h = if matches!(row, MenuRow::Separator) {
-            SEP_H_DIP
-        } else {
-            ROW_H_DIP
-        };
+        let h = row_height(&row);
         rows.push((row, RectF::new(x, cy, w, h)));
         cy += h;
     }
@@ -766,4 +871,293 @@ fn build_zoom_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
             ctx.zoom_locked,
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx() -> ContextMenuContext {
+        ContextMenuContext {
+            has_image: true,
+            has_fs_file: true,
+            has_copy_folder: true,
+            view_mode: ViewMode::Single,
+            zoom_locked: false,
+            hdr_active: false,
+            slideshow_active: false,
+            bookmarked: false,
+            show_exif: false,
+            always_on_top: false,
+            sort_order: SortOrder::NaturalName,
+        }
+    }
+
+    fn rect_center(r: RectF) -> (f32, f32) {
+        (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    }
+
+    fn find_submenu_row_rect(menu: &DarkContextMenu, target: SubmenuKind) -> RectF {
+        menu.rows
+            .iter()
+            .find_map(|(row, rc)| match row {
+                MenuRow::Submenu { kind, .. } if *kind == target => Some(*rc),
+                _ => None,
+            })
+            .expect("submenu row must exist")
+    }
+
+    fn find_main_action_rect(menu: &DarkContextMenu, target: MenuCommand) -> RectF {
+        menu.rows
+            .iter()
+            .find_map(|(row, rc)| match row {
+                MenuRow::Action { cmd, .. } if *cmd == target => Some(*rc),
+                _ => None,
+            })
+            .expect("main action row must exist")
+    }
+
+    fn find_sub_action_rect(menu: &DarkContextMenu, target: MenuCommand) -> RectF {
+        let sub = menu.submenu.as_ref().expect("submenu must be open");
+        sub.rows
+            .iter()
+            .find_map(|(row, rc)| match row {
+                MenuRow::Action { cmd, .. } if *cmd == target => Some(*rc),
+                _ => None,
+            })
+            .expect("submenu action row must exist")
+    }
+
+    #[test]
+    fn horizontal_crossing_right_padding_keeps_submenu_open_and_clicks_fit_window() {
+        let (win_w, win_h) = (1280.0, 800.0);
+        let cfg = AppConfig::default();
+        let mut menu = DarkContextMenu::open((100.0, 60.0), win_w, win_h, test_ctx(), &cfg);
+        let zoom_rc = find_submenu_row_rect(&menu, SubmenuKind::Zoom);
+        let start_y = zoom_rc.y + zoom_rc.h * 0.5;
+
+        menu.on_mouse_move(zoom_rc.x + 40.0, start_y, win_w, win_h);
+        let sub = menu.submenu.as_ref().expect("zoom submenu should open");
+        assert_eq!(sub.kind, SubmenuKind::Zoom);
+        assert!(sub.on_right, "submenu should open on the right");
+
+        let fit_rc = find_sub_action_rect(&menu, MenuCommand::ZoomFitWindow);
+        let (target_x, target_y) = rect_center(fit_rc);
+        let start_x = (zoom_rc.right() - 20.0).floor() as i32;
+        let end_x = target_x.ceil() as i32;
+
+        for x in start_x..=end_x {
+            menu.on_mouse_move(x as f32, start_y, win_w, win_h);
+            assert_eq!(
+                menu.submenu.as_ref().map(|s| s.kind),
+                Some(SubmenuKind::Zoom),
+                "submenu closed unexpectedly at x={x} while crossing right padding"
+            );
+        }
+
+        menu.on_mouse_move(target_x, target_y, win_w, win_h);
+        assert_eq!(
+            menu.on_click(target_x, target_y),
+            Some(MenuCommand::ZoomFitWindow)
+        );
+    }
+
+    #[test]
+    fn horizontal_crossing_left_padding_keeps_submenu_open_and_clicks_fit_window() {
+        let (win_w, win_h) = (1280.0, 800.0);
+        let cfg = AppConfig::default();
+        let mut menu = DarkContextMenu::open((1100.0, 60.0), win_w, win_h, test_ctx(), &cfg);
+        let zoom_rc = find_submenu_row_rect(&menu, SubmenuKind::Zoom);
+        let start_y = zoom_rc.y + zoom_rc.h * 0.5;
+
+        menu.on_mouse_move(zoom_rc.x + 40.0, start_y, win_w, win_h);
+        let sub = menu.submenu.as_ref().expect("zoom submenu should open");
+        assert_eq!(sub.kind, SubmenuKind::Zoom);
+        assert!(
+            !sub.on_right,
+            "submenu should open on the left near right edge"
+        );
+
+        let fit_rc = find_sub_action_rect(&menu, MenuCommand::ZoomFitWindow);
+        let (target_x, target_y) = rect_center(fit_rc);
+        let start_x = (zoom_rc.x + 20.0).ceil() as i32;
+        let end_x = target_x.floor() as i32;
+
+        for x in (end_x..=start_x).rev() {
+            menu.on_mouse_move(x as f32, start_y, win_w, win_h);
+            assert_eq!(
+                menu.submenu.as_ref().map(|s| s.kind),
+                Some(SubmenuKind::Zoom),
+                "submenu closed unexpectedly at x={x} while crossing left padding"
+            );
+        }
+
+        menu.on_mouse_move(target_x, target_y, win_w, win_h);
+        assert_eq!(
+            menu.on_click(target_x, target_y),
+            Some(MenuCommand::ZoomFitWindow)
+        );
+    }
+
+    #[test]
+    fn diagonal_aim_triangle_protects_submenu_across_hdr_row() {
+        let (win_w, win_h) = (1280.0, 800.0);
+        let cfg = AppConfig::default();
+        let mut menu = DarkContextMenu::open((100.0, 60.0), win_w, win_h, test_ctx(), &cfg);
+        let zoom_rc = find_submenu_row_rect(&menu, SubmenuKind::Zoom);
+        let hdr_rc = find_main_action_rect(&menu, MenuCommand::ToggleHdr);
+
+        let start = (zoom_rc.x + 60.0, zoom_rc.y + zoom_rc.h * 0.5);
+        menu.on_mouse_move(start.0, start.1, win_w, win_h);
+        let lock_rc = find_sub_action_rect(&menu, MenuCommand::ZoomToggleLock);
+        let target = rect_center(lock_rc);
+
+        let steps = 40;
+        let mut crossed_hdr = false;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let x = start.0 + (target.0 - start.0) * t;
+            let y = start.1 + (target.1 - start.1) * t;
+            if hdr_rc.contains(x, y) {
+                crossed_hdr = true;
+            }
+            menu.on_mouse_move(x, y, win_w, win_h);
+            assert_eq!(
+                menu.submenu.as_ref().map(|s| s.kind),
+                Some(SubmenuKind::Zoom),
+                "submenu closed during diagonal move at step {step} ({x:.1}, {y:.1})"
+            );
+        }
+
+        assert!(
+            crossed_hdr,
+            "test trajectory must pass over the adjacent HDR row"
+        );
+        assert_eq!(
+            menu.on_click(target.0, target.1),
+            Some(MenuCommand::ZoomToggleLock)
+        );
+    }
+
+    #[test]
+    fn diagonal_aim_triangle_works_for_left_flyout() {
+        let (win_w, win_h) = (1280.0, 800.0);
+        let cfg = AppConfig::default();
+        let mut menu = DarkContextMenu::open((1100.0, 60.0), win_w, win_h, test_ctx(), &cfg);
+        let zoom_rc = find_submenu_row_rect(&menu, SubmenuKind::Zoom);
+        let hdr_rc = find_main_action_rect(&menu, MenuCommand::ToggleHdr);
+
+        let start = (zoom_rc.right() - 60.0, zoom_rc.y + zoom_rc.h * 0.5);
+        menu.on_mouse_move(start.0, start.1, win_w, win_h);
+        let lock_rc = find_sub_action_rect(&menu, MenuCommand::ZoomToggleLock);
+        let target = rect_center(lock_rc);
+
+        let steps = 40;
+        let mut crossed_hdr = false;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let x = start.0 + (target.0 - start.0) * t;
+            let y = start.1 + (target.1 - start.1) * t;
+            if hdr_rc.contains(x, y) {
+                crossed_hdr = true;
+            }
+            menu.on_mouse_move(x, y, win_w, win_h);
+            assert_eq!(
+                menu.submenu.as_ref().map(|s| s.kind),
+                Some(SubmenuKind::Zoom),
+                "left submenu closed during diagonal move at step {step} ({x:.1}, {y:.1})"
+            );
+        }
+
+        assert!(crossed_hdr);
+        assert_eq!(
+            menu.on_click(target.0, target.1),
+            Some(MenuCommand::ZoomToggleLock)
+        );
+    }
+
+    #[test]
+    fn moving_to_unrelated_row_or_icon_bar_closes_submenu() {
+        let (win_w, win_h) = (1280.0, 800.0);
+        let cfg = AppConfig::default();
+        let mut menu = DarkContextMenu::open((100.0, 60.0), win_w, win_h, test_ctx(), &cfg);
+        let zoom_rc = find_submenu_row_rect(&menu, SubmenuKind::Zoom);
+        let settings_rc = find_main_action_rect(&menu, MenuCommand::OpenSettings);
+        let hdr_rc = find_main_action_rect(&menu, MenuCommand::ToggleHdr);
+        let zoom_center = rect_center(zoom_rc);
+
+        // Open Zoom, then move down to unrelated "偏好設定..." row.
+        menu.on_mouse_move(zoom_center.0, zoom_center.1, win_w, win_h);
+        assert!(menu.submenu.is_some());
+        let (sx, sy) = rect_center(settings_rc);
+        menu.on_mouse_move(sx, sy, win_w, win_h);
+        assert!(
+            menu.submenu.is_none(),
+            "submenu should close when hovering Preferences"
+        );
+
+        // Re-open Zoom, move straight down onto HDR (outside aim triangle).
+        menu.on_mouse_move(zoom_center.0, zoom_center.1, win_w, win_h);
+        assert!(menu.submenu.is_some());
+        menu.on_mouse_move(zoom_center.0, hdr_rc.y + hdr_rc.h * 0.5, win_w, win_h);
+        assert!(
+            menu.submenu.is_none(),
+            "moving straight down onto HDR should close submenu"
+        );
+
+        // Re-open Zoom, hover main menu blank padding: must stay open.
+        menu.on_mouse_move(zoom_center.0, zoom_center.1, win_w, win_h);
+        menu.on_mouse_move(menu.rect.x + 2.0, zoom_center.1, win_w, win_h);
+        assert_eq!(
+            menu.submenu.as_ref().map(|s| s.kind),
+            Some(SubmenuKind::Zoom),
+            "hovering menu padding must not close open submenu"
+        );
+
+        // Move into top icon bar: must close submenu.
+        let icon_rc = menu.icons[0].1;
+        let (ix, iy) = rect_center(icon_rc);
+        menu.on_mouse_move(ix, iy, win_w, win_h);
+        assert!(
+            menu.submenu.is_none(),
+            "hovering top icon bar should close submenu"
+        );
+
+        // Re-open Zoom, move completely outside main and submenu: must close submenu.
+        menu.on_mouse_move(zoom_center.0, zoom_center.1, win_w, win_h);
+        assert!(menu.submenu.is_some());
+        menu.on_mouse_move(10.0, 10.0, win_w, win_h);
+        assert!(
+            menu.submenu.is_none(),
+            "moving outside both menu panels should close submenu"
+        );
+    }
+
+    #[test]
+    fn returning_from_submenu_onto_other_main_row_closes_submenu() {
+        let (win_w, win_h) = (1280.0, 800.0);
+        let cfg = AppConfig::default();
+        let mut menu = DarkContextMenu::open((100.0, 60.0), win_w, win_h, test_ctx(), &cfg);
+        let zoom_rc = find_submenu_row_rect(&menu, SubmenuKind::Zoom);
+        let exif_rc = find_main_action_rect(&menu, MenuCommand::ToggleExif);
+        let zoom_start = (zoom_rc.x + 60.0, zoom_rc.y + zoom_rc.h * 0.5);
+
+        menu.on_mouse_move(zoom_start.0, zoom_start.1, win_w, win_h);
+        let lock_rc = find_sub_action_rect(&menu, MenuCommand::ZoomToggleLock);
+        let (lx, ly) = rect_center(lock_rc);
+        menu.on_mouse_move(lx, ly, win_w, win_h);
+        assert!(menu.submenu.is_some());
+
+        // Move back left out of the submenu onto an unrelated main row ("檔案 / EXIF 資訊").
+        menu.on_mouse_move(
+            exif_rc.right() - 20.0,
+            exif_rc.y + exif_rc.h * 0.5,
+            win_w,
+            win_h,
+        );
+        assert!(
+            menu.submenu.is_none(),
+            "leaving submenu back onto another main row should close submenu"
+        );
+    }
 }
