@@ -4,7 +4,7 @@
 
 **極致輕量、毫秒秒開、零廣告的 Windows 原生圖片與漫畫瀏覽器**
 
-[![Version](https://img.shields.io/badge/version-v0.2.0-3B99FC?style=flat-square)](https://github.com/D9521/SwiftView/releases)
+[![Version](https://img.shields.io/badge/version-v0.2.1-3B99FC?style=flat-square)](https://github.com/D9521/SwiftView/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](#下載與使用)
 [![Tech](https://img.shields.io/badge/stack-Rust%20%2B%20Win32%20%2B%20Direct2D-DEA584?style=flat-square)](#為什麼選擇-swiftview)
 [![License](https://img.shields.io/badge/license-MIT-58D68D?style=flat-square)](Cargo.toml)
@@ -60,7 +60,7 @@
 
 ## 下載與使用
 
-1. 前往 [**GitHub Releases**](https://github.com/D9521/SwiftView/releases) 下載最新版本的 `SwiftView-v0.2.0-windows-x64.zip`。
+1. 前往 [**GitHub Releases**](https://github.com/D9521/SwiftView/releases) 下載最新版本的 `SwiftView-v0.2.1-windows-x64.zip`。
 2. 解壓縮後直接執行 `swiftview.exe`（綠色免安裝，無須任何額外執行環境；內附 `fonts/` 更紗黑體 UI 字體包，系統未安裝字體時會自動透過 DirectWrite 離線載入，無須管理員權限）。
 3. **設為系統預設看圖軟體**：按 `F5` 開啟設定 → 點選「關聯副檔名」→ 點擊右側「系統預設程式設定」，在 Windows 設定中指定 SwiftView 即可。
 4. **設定檔位置**：`%LOCALAPPDATA%\SwiftView\config.toml`（可於設定視窗內一鍵匯出備份或開啟資料夾）。
@@ -106,7 +106,7 @@ cargo test --workspace
 # 2. 編譯最佳化 Release 執行檔（產出 target\release\swiftview.exe）
 cargo build --release
 
-# 3. 打包含更紗黑體 UI（SIL OFL 1.1）的 GitHub Release 綠色版 ZIP（產出 dist\SwiftView-v0.2.0-windows-x64.zip）
+# 3. 打包含更紗黑體 UI（SIL OFL 1.1）的 GitHub Release 綠色版 ZIP（產出 dist\SwiftView-v0.2.1-windows-x64.zip）
 .\scripts\package-release.ps1 -SkipBuild
 ```
 

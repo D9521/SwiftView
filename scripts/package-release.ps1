@@ -111,9 +111,15 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
 
 $zipItem = Get-Item $ZipPath
-$hash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash
+$zipHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
+$exeHash = (Get-FileHash -Algorithm SHA256 -Path $ExePath).Hash.ToLowerInvariant()
+$SumsPath = Join-Path $OutFullDir "SHA256SUMS.txt"
+$sumsContent = "$zipHash  SwiftView-v$Version-windows-x64.zip`n$exeHash  swiftview.exe`n"
+[System.IO.File]::WriteAllText($SumsPath, $sumsContent, (New-Object System.Text.UTF8Encoding($false)))
+
 Write-Host ""
 Write-Host "Portable Release Ready:"
 Write-Host "  ZIP   : $($zipItem.FullName)"
 Write-Host "  Size  : $([math]::Round($zipItem.Length / 1MB, 2)) MB ($($zipItem.Length) bytes)"
-Write-Host "  SHA256: $hash"
+Write-Host "  SHA256: $zipHash"
+Write-Host "  SUMS  : $SumsPath"
