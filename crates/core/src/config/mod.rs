@@ -182,6 +182,7 @@ impl Default for MouseConfig {
 pub struct ViewConfig {
     pub default_zoom: DefaultZoomPreset,
     pub last_zoom_preset: DefaultZoomPreset,
+    pub stretch_small_images: bool,
     pub default_view_mode: DefaultViewPreset,
     pub double_page_rtl: bool,
     pub double_page_cover_alone: bool,
@@ -202,6 +203,7 @@ impl Default for ViewConfig {
         Self {
             default_zoom: DefaultZoomPreset::FitWindow,
             last_zoom_preset: DefaultZoomPreset::FitWindow,
+            stretch_small_images: false,
             default_view_mode: DefaultViewPreset::Single,
             double_page_rtl: true,
             double_page_cover_alone: true,
@@ -445,5 +447,16 @@ mod tests {
         assert_eq!(cfg.performance.cache_budget_mb, MAX_CACHE_BUDGET_MB);
         assert_eq!(cfg.performance.preload_after, 8);
         assert_eq!(cfg.files.slideshow_interval_ms, 500);
+    }
+
+    #[test]
+    fn legacy_toml_without_new_view_fields_uses_defaults() {
+        let legacy = r#"
+[view]
+pin_top_bar = false
+"#;
+        let cfg: AppConfig = toml::from_str(legacy).unwrap();
+        assert!(!cfg.view.pin_top_bar);
+        assert!(!cfg.view.stretch_small_images);
     }
 }

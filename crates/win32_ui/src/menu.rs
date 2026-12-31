@@ -46,11 +46,16 @@ pub enum MenuCommand {
     ViewDoubleRtl = 1102,
     ViewDoubleLtr = 1103,
     ViewStrip = 1104,
+    ViewToggleCoverAlone = 1105,
+    ViewSwapDoubleSides = 1106,
+    ViewOffsetNextPage = 1107,
+    ViewOffsetPrevPage = 1108,
     ZoomFitWindow = 1201,
     ZoomFitWidth = 1202,
     ZoomFitHeight = 1205,
     ZoomOriginal100 = 1203,
     ZoomToggleLock = 1204,
+    ZoomToggleStretchSmall = 1206,
     RotateCw = 1301,
     RotateCcw = 1302,
     Rotate180 = 1306,
@@ -473,7 +478,11 @@ pub fn show_file_menu(hwnd: HWND, cfg: &AppConfig) -> Option<MenuSelection> {
     run_popup_menu(hwnd, &items)
 }
 
-pub fn show_group_menu(hwnd: HWND, view_mode: ViewMode) -> Option<MenuSelection> {
+pub fn show_group_menu(
+    hwnd: HWND,
+    view_mode: ViewMode,
+    cover_alone: bool,
+) -> Option<MenuSelection> {
     let items = vec![
         menu_item(
             MenuCommand::ViewSingle,
@@ -495,17 +504,47 @@ pub fn show_group_menu(hwnd: HWND, view_mode: ViewMode) -> Option<MenuSelection>
             "條漫連續捲動 (5)",
             matches!(view_mode, ViewMode::Strip),
         ),
+        sep_item(),
+        menu_item(
+            MenuCommand::ViewToggleCoverAlone,
+            "首頁封面獨立 (C)",
+            cover_alone,
+        ),
+        menu_item(
+            MenuCommand::ViewSwapDoubleSides,
+            "左右頁對調 RTL ⇄ LTR (S)",
+            false,
+        ),
+        menu_item(
+            MenuCommand::ViewOffsetNextPage,
+            "錯頁微調 +1 頁 (Shift+Space)",
+            false,
+        ),
+        menu_item(
+            MenuCommand::ViewOffsetPrevPage,
+            "錯頁微調 -1 頁 (Shift+Bksp)",
+            false,
+        ),
     ];
     run_popup_menu(hwnd, &items)
 }
 
-pub fn show_zoom_menu(hwnd: HWND, zoom_locked: bool) -> Option<MenuSelection> {
+pub fn show_zoom_menu(
+    hwnd: HWND,
+    zoom_locked: bool,
+    stretch_small_images: bool,
+) -> Option<MenuSelection> {
     let items = vec![
         menu_item(MenuCommand::ZoomFitWindow, "符合視窗 (*)", false),
         menu_item(MenuCommand::ZoomFitWidth, "符合寬度", false),
         menu_item(MenuCommand::ZoomFitHeight, "符合高度", false),
         menu_item(MenuCommand::ZoomOriginal100, "100% 原圖 (0)", false),
         sep_item(),
+        menu_item(
+            MenuCommand::ZoomToggleStretchSmall,
+            "拉伸小圖（允許放大超過 100%）",
+            stretch_small_images,
+        ),
         menu_item(MenuCommand::ZoomToggleLock, "鎖定縮放 (L)", zoom_locked),
     ];
     run_popup_menu(hwnd, &items)
@@ -631,11 +670,16 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
         1102 => MenuCommand::ViewDoubleRtl,
         1103 => MenuCommand::ViewDoubleLtr,
         1104 => MenuCommand::ViewStrip,
+        1105 => MenuCommand::ViewToggleCoverAlone,
+        1106 => MenuCommand::ViewSwapDoubleSides,
+        1107 => MenuCommand::ViewOffsetNextPage,
+        1108 => MenuCommand::ViewOffsetPrevPage,
         1201 => MenuCommand::ZoomFitWindow,
         1202 => MenuCommand::ZoomFitWidth,
         1205 => MenuCommand::ZoomFitHeight,
         1203 => MenuCommand::ZoomOriginal100,
         1204 => MenuCommand::ZoomToggleLock,
+        1206 => MenuCommand::ZoomToggleStretchSmall,
         1301 => MenuCommand::RotateCw,
         1302 => MenuCommand::RotateCcw,
         1306 => MenuCommand::Rotate180,

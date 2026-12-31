@@ -100,6 +100,7 @@ impl AppController {
         let last_saved_toml = config.serialize_pretty().unwrap_or_default();
         let strip_gap = config.view.strip_gap_px as f32;
         let mut viewport = ViewportController::new(target.width_px as f32, target.height_px as f32);
+        viewport.set_stretch_small_images(config.view.stretch_small_images, 0);
         apply_default_zoom_preset(&mut viewport, &config, 0);
         let view_mode = default_view_mode_from_cfg(&config);
 

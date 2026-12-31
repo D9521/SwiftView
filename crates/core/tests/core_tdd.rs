@@ -15,7 +15,7 @@ use swiftview_core::source::{
 };
 use swiftview_core::viewport::{
     AlignOnOpen, EdgeLatch, StripLayout, ViewMode, ViewportAction, ViewportController, WHEEL_DELTA,
-    ZoomMode, compute_spread, step_page,
+    ZoomMode, align_anchor_for_cover_toggle, compute_spread, step_page, step_single_page,
 };
 
 struct TempDirGuard(PathBuf);
@@ -641,4 +641,97 @@ fn adjacent_source_natural_sort_skips_empty_and_hidden() {
     assert_eq!(find_adjacent_source(&ch10, -1, false), Some(ch1.clone()));
     // Delta 0 -> None.
     assert_eq!(find_adjacent_source(&ch1, 0, true), None);
+}
+
+#[test]
+fn double_page_swap_cover_toggle_offset_and_loop_navigation() {
+    let portrait = |_idx: usize| Some((1000u32, 1400u32));
+
+    // Swap RTL <-> LTR preserves cover_alone and reverses left/right slots.
+    let rtl = ViewMode::DoubleRtl { cover_alone: true };
+    let ltr = rtl.swap_double_sides();
+    assert_eq!(ltr, ViewMode::DoubleLtr { cover_alone: true });
+    assert_eq!(ltr.swap_double_sides(), rtl);
+
+    let rtl_s = compute_spread(rtl, 1, 6, portrait).unwrap();
+    let ltr_s = compute_spread(ltr, 1, 6, portrait).unwrap();
+    assert_eq!((rtl_s.left, rtl_s.right), (2, Some(1)));
+    assert_eq!((ltr_s.left, ltr_s.right), (1, Some(2)));
+
+    // Toggle cover_alone re-aligns anchor cleanly between (0)(1,2)(3,4) and (0,1)(2,3)(4,5).
+    let no_cover = rtl.toggle_cover_alone();
+    assert_eq!(no_cover, ViewMode::DoubleRtl { cover_alone: false });
+    assert_eq!(align_anchor_for_cover_toggle(no_cover, 1, 6), 0);
+    assert_eq!(align_anchor_for_cover_toggle(rtl, 2, 6), 1);
+    assert_eq!(align_anchor_for_cover_toggle(no_cover, 0, 6), 0);
+
+    // Manual +/-1 single-page offset shifts anchor cleanly for shifted spreads.
+    assert_eq!(step_single_page(1, 1, 6, false), 2);
+    assert_eq!(step_single_page(2, -1, 6, false), 1);
+    assert_eq!(step_single_page(5, 1, 6, false), 5);
+    assert_eq!(step_single_page(5, 1, 6, true), 0);
+    assert_eq!(step_single_page(0, -1, 6, true), 5);
+
+    // Loop traversal forward and backward across portrait + wide pages without deadlock.
+    let dims_with_wide = |idx: usize| -> Option<(u32, u32)> {
+        if idx == 3 {
+            Some((2400, 1600))
+        } else {
+            Some((1000, 1400))
+        }
+    };
+    let mut cur = 0usize;
+    let mut visited_fwd = vec![cur];
+    for _ in 0..8 {
+        cur = step_page(rtl, cur, 1, 6, true, dims_with_wide);
+        visited_fwd.push(cur);
+        if cur == 0 {
+            break;
+        }
+    }
+    assert_eq!(visited_fwd, vec![0, 1, 3, 4, 0]);
+
+    // Backward loop from 0 lands on last valid spread anchor and walks back cleanly.
+    let back_from_0 = step_page(no_cover, 0, -1, 6, true, portrait);
+    assert_eq!(back_from_0, 4);
+    assert_eq!(step_page(no_cover, 4, 1, 6, true, portrait), 0);
+    assert_eq!(step_page(rtl, 0, -1, 4, true, portrait), 3);
+    assert_eq!(step_page(rtl, 0, -1, 5, true, portrait), 3);
+}
+
+#[test]
+fn viewport_stretch_small_images_bounds_fit_modes_without_blocking_custom_zoom() {
+    let mut vp = ViewportController::new(1280.0, 720.0);
+    assert!(!vp.stretch_small_images());
+
+    // Small image (400x300) in 1280x720 stays capped at 100% when stretch_small_images == false.
+    vp.set_content(400.0, 300.0, AlignOnOpen::Center, 0);
+    assert!((vp.zoom() - 1.0).abs() < 1e-5);
+
+    vp.set_zoom_mode(ZoomMode::FitWidth, 10);
+    assert!((vp.zoom() - 1.0).abs() < 1e-5);
+
+    vp.set_zoom_mode(ZoomMode::FitHeight, 20);
+    assert!((vp.zoom() - 1.0).abs() < 1e-5);
+
+    // Manual custom zoom still upscales past 100% even when stretch_small_images == false.
+    vp.set_zoom_mode(ZoomMode::Custom(2.5), 30);
+    assert!((vp.zoom() - 2.5).abs() < 1e-5);
+
+    // Enabling stretch_small_images upscales small images to fit window/width/height.
+    vp.set_zoom_mode(ZoomMode::FitWindow, 40);
+    vp.set_stretch_small_images(true, 50);
+    assert!((vp.zoom() - 2.4).abs() < 1e-4);
+
+    vp.set_zoom_mode(ZoomMode::FitWidth, 60);
+    assert!((vp.zoom() - 3.2).abs() < 1e-4);
+
+    vp.set_zoom_mode(ZoomMode::FitHeight, 70);
+    assert!((vp.zoom() - 2.4).abs() < 1e-4);
+
+    // Large image (2560x1440) downscales identically regardless of stretch_small_images.
+    vp.set_stretch_small_images(false, 80);
+    vp.set_zoom_mode(ZoomMode::FitWindow, 90);
+    vp.set_content(2560.0, 1440.0, AlignOnOpen::Center, 100);
+    assert!((vp.zoom() - 0.5).abs() < 1e-4);
 }

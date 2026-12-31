@@ -243,7 +243,7 @@ pub fn handle_key_down(hwnd: HWND, vk: u16) {
         if dispatch_modifier_key(app, hwnd, vk, ctrl, shift, alt) {
             return;
         }
-        if dispatch_nav_or_view_key(app, vk) {
+        if dispatch_nav_or_view_key(app, vk, shift) {
             return;
         }
         dispatch_zoom_or_tool_key(app, vk, shift);
@@ -311,8 +311,16 @@ fn pan_by_arrow_key(app: &mut AppController, vk: u16) -> bool {
     true
 }
 
-fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16) -> bool {
+fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16, shift: bool) -> bool {
     if app.config.general.arrow_keys_pan_only && pan_by_arrow_key(app, vk) {
+        return true;
+    }
+    if shift && vk == VK_SPACE.0 {
+        app.nudge_single_page(1);
+        return true;
+    }
+    if shift && vk == VK_BACK.0 {
+        app.nudge_single_page(-1);
         return true;
     }
     if vk == VK_RIGHT.0 || vk == VK_NEXT.0 || vk == VK_SPACE.0 {
@@ -326,13 +334,11 @@ fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16) -> bool {
     match vk {
         k if k == VK_OEM_4.0 => app.switch_adjacent_source(-1),
         k if k == VK_OEM_6.0 => app.switch_adjacent_source(1),
+        k if k == b'S' as u16 => app.handle_menu_command(MenuCommand::ViewSwapDoubleSides),
+        k if k == b'C' as u16 => app.handle_menu_command(MenuCommand::ViewToggleCoverAlone),
         k if k == b'1' as u16 => app.set_view_mode(ViewMode::Single),
-        k if k == b'2' as u16 => app.set_view_mode(ViewMode::DoubleRtl {
-            cover_alone: app.config.view.double_page_cover_alone,
-        }),
-        k if k == b'3' as u16 => app.set_view_mode(ViewMode::DoubleLtr {
-            cover_alone: app.config.view.double_page_cover_alone,
-        }),
+        k if k == b'2' as u16 => app.handle_menu_command(MenuCommand::ViewDoubleRtl),
+        k if k == b'3' as u16 => app.handle_menu_command(MenuCommand::ViewDoubleLtr),
         k if k == b'5' as u16 => app.set_view_mode(ViewMode::Strip),
         k if k == VK_RETURN.0 => {
             app.apply_viewport_action(swiftview_core::viewport::ViewportAction::ToggleFullscreen)

@@ -82,6 +82,7 @@ pub enum ControlId {
     ToggleIcc,
     ToggleHdr,
     ToggleHqScale,
+    ToggleStretchSmall,
     CacheBudget(u32),
     PreloadCount(usize, usize),
     DefaultZoom(DefaultZoomPreset),

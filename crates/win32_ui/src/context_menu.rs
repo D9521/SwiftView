@@ -12,7 +12,7 @@ use crate::widgets::{
 };
 
 const MENU_W_DIP: f32 = 286.0;
-const SUB_W_DIP: f32 = 196.0;
+const SUB_W_DIP: f32 = 228.0;
 const ICON_BAR_H_DIP: f32 = 44.0;
 const ROW_H_DIP: f32 = 28.0;
 const SEP_H_DIP: f32 = 9.0;
@@ -60,6 +60,8 @@ pub struct ContextMenuContext {
     pub has_fs_file: bool,
     pub has_copy_folder: bool,
     pub view_mode: ViewMode,
+    pub cover_alone: bool,
+    pub stretch_small_images: bool,
     pub zoom_locked: bool,
     pub hdr_active: bool,
     pub slideshow_active: bool,
@@ -788,6 +790,7 @@ fn build_sort_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
 }
 
 fn build_view_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
+    let is_double = ctx.view_mode.is_double();
     vec![
         action_row(
             "單頁檢視",
@@ -816,6 +819,35 @@ fn build_view_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
             MenuCommand::ViewStrip,
             true,
             matches!(ctx.view_mode, ViewMode::Strip),
+        ),
+        MenuRow::Separator,
+        action_row(
+            "首頁封面獨立",
+            "C",
+            MenuCommand::ViewToggleCoverAlone,
+            true,
+            ctx.cover_alone,
+        ),
+        action_row(
+            "左右頁對調",
+            "S",
+            MenuCommand::ViewSwapDoubleSides,
+            is_double,
+            false,
+        ),
+        action_row(
+            "錯頁微調 +1 頁",
+            "Shift+Space",
+            MenuCommand::ViewOffsetNextPage,
+            ctx.has_image && is_double,
+            false,
+        ),
+        action_row(
+            "錯頁微調 -1 頁",
+            "Shift+Bksp",
+            MenuCommand::ViewOffsetPrevPage,
+            ctx.has_image && is_double,
+            false,
         ),
     ]
 }
@@ -864,6 +896,13 @@ fn build_zoom_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
         action_row("100% 原圖", "0", MenuCommand::ZoomOriginal100, true, false),
         MenuRow::Separator,
         action_row(
+            "拉伸小圖",
+            "",
+            MenuCommand::ZoomToggleStretchSmall,
+            true,
+            ctx.stretch_small_images,
+        ),
+        action_row(
             "鎖定目前縮放",
             "L",
             MenuCommand::ZoomToggleLock,
@@ -883,6 +922,8 @@ mod tests {
             has_fs_file: true,
             has_copy_folder: true,
             view_mode: ViewMode::Single,
+            cover_alone: true,
+            stretch_small_images: false,
             zoom_locked: false,
             hdr_active: false,
             slideshow_active: false,

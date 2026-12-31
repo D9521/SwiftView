@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use swiftview_core::config::{MiddleClickAction, SortOrder};
 use swiftview_core::source::{MemorySource, SourceKind, find_adjacent_source};
-use swiftview_core::viewport::{AlignOnOpen, ViewMode, ZoomMode};
+use swiftview_core::viewport::{
+    AlignOnOpen, ViewMode, ZoomMode, align_anchor_for_cover_toggle, step_single_page,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, KillTimer, PostQuitMessage, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SetTimer,
 };
@@ -40,6 +42,8 @@ impl AppController {
             has_fs_file: has_fs,
             has_copy_folder: !self.config.files.copy_to_folders.is_empty(),
             view_mode: self.view_mode,
+            cover_alone: self.config.view.double_page_cover_alone,
+            stretch_small_images: self.config.view.stretch_small_images,
             zoom_locked: self.viewport.is_zoom_locked(),
             hdr_active: self.hdr_active,
             slideshow_active: self.slideshow_active,
@@ -135,12 +139,20 @@ impl AppController {
                 }
             }
             HitTarget::TopGroup => {
-                if let Some(sel) = show_group_menu(self.hwnd, self.view_mode) {
+                if let Some(sel) = show_group_menu(
+                    self.hwnd,
+                    self.view_mode,
+                    self.config.view.double_page_cover_alone,
+                ) {
                     self.handle_menu_selection(sel);
                 }
             }
             HitTarget::TopZoom => {
-                if let Some(sel) = show_zoom_menu(self.hwnd, self.viewport.is_zoom_locked()) {
+                if let Some(sel) = show_zoom_menu(
+                    self.hwnd,
+                    self.viewport.is_zoom_locked(),
+                    self.config.view.stretch_small_images,
+                ) {
                     self.handle_menu_selection(sel);
                 }
             }
@@ -252,11 +264,16 @@ impl AppController {
             | MenuCommand::ViewDoubleRtl
             | MenuCommand::ViewDoubleLtr
             | MenuCommand::ViewStrip
+            | MenuCommand::ViewToggleCoverAlone
+            | MenuCommand::ViewSwapDoubleSides
+            | MenuCommand::ViewOffsetNextPage
+            | MenuCommand::ViewOffsetPrevPage
             | MenuCommand::ZoomFitWindow
             | MenuCommand::ZoomFitWidth
             | MenuCommand::ZoomFitHeight
             | MenuCommand::ZoomOriginal100
             | MenuCommand::ZoomToggleLock
+            | MenuCommand::ZoomToggleStretchSmall
             | MenuCommand::SortNatural
             | MenuCommand::SortNameDesc
             | MenuCommand::SortModifiedDesc
@@ -281,13 +298,25 @@ impl AppController {
         let now = self.now_ms();
         match cmd {
             MenuCommand::ViewSingle => self.set_view_mode(ViewMode::Single),
-            MenuCommand::ViewDoubleRtl => self.set_view_mode(ViewMode::DoubleRtl {
-                cover_alone: self.config.view.double_page_cover_alone,
-            }),
-            MenuCommand::ViewDoubleLtr => self.set_view_mode(ViewMode::DoubleLtr {
-                cover_alone: self.config.view.double_page_cover_alone,
-            }),
+            MenuCommand::ViewDoubleRtl => {
+                self.config.view.double_page_rtl = true;
+                self.mark_config_dirty();
+                self.set_view_mode(ViewMode::DoubleRtl {
+                    cover_alone: self.config.view.double_page_cover_alone,
+                });
+            }
+            MenuCommand::ViewDoubleLtr => {
+                self.config.view.double_page_rtl = false;
+                self.mark_config_dirty();
+                self.set_view_mode(ViewMode::DoubleLtr {
+                    cover_alone: self.config.view.double_page_cover_alone,
+                });
+            }
             MenuCommand::ViewStrip => self.set_view_mode(ViewMode::Strip),
+            MenuCommand::ViewToggleCoverAlone => self.toggle_cover_alone(),
+            MenuCommand::ViewSwapDoubleSides => self.swap_double_sides(),
+            MenuCommand::ViewOffsetNextPage => self.nudge_single_page(1),
+            MenuCommand::ViewOffsetPrevPage => self.nudge_single_page(-1),
             MenuCommand::ZoomFitWindow => {
                 self.viewport.set_zoom_mode(ZoomMode::FitWindow, now);
                 self.invalidate();
@@ -311,6 +340,17 @@ impl AppController {
                     "已鎖定縮放"
                 } else {
                     "已解除縮放鎖定"
+                });
+            }
+            MenuCommand::ZoomToggleStretchSmall => {
+                let stretch = !self.config.view.stretch_small_images;
+                self.config.view.stretch_small_images = stretch;
+                self.viewport.set_stretch_small_images(stretch, now);
+                self.mark_config_dirty();
+                self.show_toast(if stretch {
+                    "拉伸小圖：已開啟"
+                } else {
+                    "拉伸小圖：已關閉（小圖維持 100%）"
                 });
             }
             MenuCommand::SortNatural => self.apply_sort_order(SortOrder::NaturalName),
@@ -504,6 +544,63 @@ impl AppController {
         self.sync_viewport_for_current();
         self.request_current_window();
         self.invalidate();
+    }
+
+    pub fn toggle_cover_alone(&mut self) {
+        let next_cover = !self.config.view.double_page_cover_alone;
+        self.config.view.double_page_cover_alone = next_cover;
+        self.mark_config_dirty();
+        if self.view_mode.is_double() {
+            self.view_mode = self.view_mode.toggle_cover_alone();
+            if let Some(src) = &self.source {
+                self.current_index =
+                    align_anchor_for_cover_toggle(self.view_mode, self.current_index, src.len());
+            }
+            self.sync_viewport_for_current();
+            self.request_current_window();
+        }
+        self.show_toast(if next_cover {
+            "首頁封面獨立：已開啟"
+        } else {
+            "首頁封面獨立：已關閉"
+        });
+    }
+
+    pub fn swap_double_sides(&mut self) {
+        if !self.view_mode.is_double() {
+            self.show_toast("目前非雙頁模式（按 2 或 3 切換雙頁）");
+            return;
+        }
+        self.view_mode = self.view_mode.swap_double_sides();
+        let is_rtl = matches!(self.view_mode, ViewMode::DoubleRtl { .. });
+        self.config.view.double_page_rtl = is_rtl;
+        self.mark_config_dirty();
+        self.sync_viewport_for_current();
+        self.show_toast(if is_rtl {
+            "已對調為日漫雙頁 (RTL 右→左)"
+        } else {
+            "已對調為雙頁檢視 (LTR 左→右)"
+        });
+    }
+
+    pub fn nudge_single_page(&mut self, delta: i32) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let next = step_single_page(
+            self.current_index,
+            delta,
+            src.len(),
+            self.config.files.loop_navigation,
+        );
+        if next != self.current_index {
+            self.navigate_to(next, AlignOnOpen::Top);
+            self.show_toast(if delta > 0 {
+                "雙頁錯頁微調 +1 頁"
+            } else {
+                "雙頁錯頁微調 -1 頁"
+            });
+        }
     }
 
     pub fn toggle_slideshow(&mut self) {

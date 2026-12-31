@@ -78,6 +78,9 @@ fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
         ControlId::PillSize(s) => cfg.view.pill_scale = s,
         ControlId::CanvasBg(rgb) => cfg.view.canvas_bg_rgb = rgb,
         ControlId::DefaultZoom(z) => cfg.view.default_zoom = z,
+        ControlId::ToggleStretchSmall => {
+            cfg.view.stretch_small_images = !cfg.view.stretch_small_images
+        }
         ControlId::DefaultView(v) => cfg.view.default_view_mode = v,
         ControlId::ToggleCoverAlone => {
             cfg.view.double_page_cover_alone = !cfg.view.double_page_cover_alone

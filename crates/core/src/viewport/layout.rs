@@ -14,6 +14,43 @@ pub enum ViewMode {
     Strip,
 }
 
+impl ViewMode {
+    #[must_use]
+    pub const fn is_double(self) -> bool {
+        matches!(self, Self::DoubleRtl { .. } | Self::DoubleLtr { .. })
+    }
+
+    #[must_use]
+    pub const fn cover_alone(self) -> Option<bool> {
+        match self {
+            Self::DoubleRtl { cover_alone } | Self::DoubleLtr { cover_alone } => Some(cover_alone),
+            Self::Single | Self::Strip => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn toggle_cover_alone(self) -> Self {
+        match self {
+            Self::DoubleRtl { cover_alone } => Self::DoubleRtl {
+                cover_alone: !cover_alone,
+            },
+            Self::DoubleLtr { cover_alone } => Self::DoubleLtr {
+                cover_alone: !cover_alone,
+            },
+            other => other,
+        }
+    }
+
+    #[must_use]
+    pub const fn swap_double_sides(self) -> Self {
+        match self {
+            Self::DoubleRtl { cover_alone } => Self::DoubleLtr { cover_alone },
+            Self::DoubleLtr { cover_alone } => Self::DoubleRtl { cover_alone },
+            other => other,
+        }
+    }
+}
+
 /// Ordered visual slots for a single page or double-page spread (left-to-right on screen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpreadSlots {
@@ -132,7 +169,7 @@ where
 
     if current == 0 {
         return if loop_nav {
-            total_pages.saturating_sub(1)
+            last_spread_anchor(mode, total_pages, &dim_lookup)
         } else {
             0
         };
@@ -152,6 +189,71 @@ where
             if can_pair { prev2 } else { prev1 }
         }
     }
+}
+
+/// Shifts the logical page anchor by exactly one page (`+1` or `-1`) for manual dual-page offset
+/// adjustment (fixing shifted comic spreads without altering the active `ViewMode`).
+#[must_use]
+pub fn step_single_page(current: usize, delta: i32, total_pages: usize, loop_nav: bool) -> usize {
+    if total_pages <= 1 || delta == 0 {
+        return current.min(total_pages.saturating_sub(1));
+    }
+    let last = total_pages.saturating_sub(1);
+    if delta > 0 {
+        if current < last {
+            return current + 1;
+        }
+        return if loop_nav { 0 } else { last };
+    }
+    if current > 0 {
+        return current - 1;
+    }
+    if loop_nav { last } else { 0 }
+}
+
+/// Re-aligns `current` anchor onto the new spread parity immediately after toggling `cover_alone`
+/// so the user sees `(1,2)(3,4)` switch cleanly to `(0)(1,2)` (or vice versa) without losing place.
+#[must_use]
+pub fn align_anchor_for_cover_toggle(mode: ViewMode, current: usize, total_pages: usize) -> usize {
+    if total_pages == 0 {
+        return 0;
+    }
+    let clamped = current.min(total_pages.saturating_sub(1));
+    let Some(cover_alone) = mode.cover_alone() else {
+        return clamped;
+    };
+    if clamped == 0 {
+        return 0;
+    }
+    let target_is_odd = cover_alone;
+    let current_is_odd = clamped % 2 == 1;
+    if current_is_odd == target_is_odd {
+        clamped
+    } else {
+        clamped.saturating_sub(1)
+    }
+}
+
+fn last_spread_anchor<F>(mode: ViewMode, total_pages: usize, dim_lookup: &F) -> usize
+where
+    F: Fn(usize) -> Option<(u32, u32)>,
+{
+    let last = total_pages.saturating_sub(1);
+    let Some(cover_alone) = mode.cover_alone() else {
+        return last;
+    };
+    if last == 0 {
+        return 0;
+    }
+    let prev = last - 1;
+    let matches_grid_pair = if cover_alone {
+        prev > 0 && prev % 2 == 1
+    } else {
+        prev % 2 == 0
+    };
+    let can_pair =
+        matches_grid_pair && !is_wide_spread(dim_lookup(prev)) && !is_wide_spread(dim_lookup(last));
+    if can_pair { prev } else { last }
 }
 
 /// Vertical webtoon/strip layout with prefix-sum offsets and strict viewport culling.

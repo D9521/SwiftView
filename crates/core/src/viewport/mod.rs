@@ -2,7 +2,10 @@
 
 pub mod layout;
 
-pub use layout::{SpreadSlots, StripLayout, ViewMode, compute_spread, is_wide_spread, step_page};
+pub use layout::{
+    SpreadSlots, StripLayout, ViewMode, align_anchor_for_cover_toggle, compute_spread,
+    is_wide_spread, step_page, step_single_page,
+};
 
 use crate::config::{DoubleClickAction, EdgeTurnDebounce, MouseConfig, WheelBehavior};
 
@@ -130,6 +133,7 @@ pub struct ViewportController {
     content_w: f32,
     content_h: f32,
     zoom_mode: ZoomMode,
+    stretch_small_images: bool,
     zoom_locked: bool,
     zoom: f32,
     offset_x: f32,
@@ -150,6 +154,7 @@ impl ViewportController {
             content_w: 0.0,
             content_h: 0.0,
             zoom_mode: ZoomMode::FitWindow,
+            stretch_small_images: false,
             zoom_locked: false,
             zoom: 1.0,
             offset_x: 0.0,
@@ -193,6 +198,20 @@ impl ViewportController {
 
     pub fn set_zoom_locked(&mut self, locked: bool) {
         self.zoom_locked = locked;
+    }
+
+    #[must_use]
+    pub const fn stretch_small_images(&self) -> bool {
+        self.stretch_small_images
+    }
+
+    pub fn set_stretch_small_images(&mut self, stretch: bool, now_ms: u64) {
+        if self.stretch_small_images == stretch {
+            return;
+        }
+        self.stretch_small_images = stretch;
+        self.recompute_zoom_for_mode();
+        self.align_content(AlignOnOpen::Center, now_ms);
     }
 
     #[must_use]
@@ -615,12 +634,17 @@ impl ViewportController {
             return;
         }
 
+        let max_fit = if self.stretch_small_images {
+            MAX_ZOOM
+        } else {
+            1.0
+        };
         self.zoom = match self.zoom_mode {
             ZoomMode::FitWindow => (self.viewport_w / cw)
                 .min(self.viewport_h / ch)
-                .clamp(MIN_ZOOM, MAX_ZOOM),
-            ZoomMode::FitWidth => (self.viewport_w / cw).clamp(MIN_ZOOM, MAX_ZOOM),
-            ZoomMode::FitHeight => (self.viewport_h / ch).clamp(MIN_ZOOM, MAX_ZOOM),
+                .clamp(MIN_ZOOM, max_fit),
+            ZoomMode::FitWidth => (self.viewport_w / cw).clamp(MIN_ZOOM, max_fit),
+            ZoomMode::FitHeight => (self.viewport_h / ch).clamp(MIN_ZOOM, max_fit),
             ZoomMode::Original100 => 1.0,
             ZoomMode::Custom(z) => z.clamp(MIN_ZOOM, MAX_ZOOM),
         };

@@ -33,7 +33,7 @@ const ASSOC_ROWS: [(&str, &str, bool); 14] = [
     ("rar / cbr", "動態載入 UnRAR64.dll", false),
 ];
 
-const KEYBOARD_ROWS: [(&str, &str, &str); 12] = [
+const KEYBOARD_ROWS: [(&str, &str, &str); 13] = [
     ("快速鍵", "分類", "功能說明"),
     (
         "← / → / Space / Backspace",
@@ -45,6 +45,11 @@ const KEYBOARD_ROWS: [(&str, &str, &str); 12] = [
         "1 / 2 / 3 / 5",
         "檢視",
         "單頁 / 日漫雙頁 RTL / 雙頁 LTR / 條漫捲動",
+    ),
+    (
+        "S / C / Shift+Space",
+        "雙頁",
+        "左右頁對調 / 首頁封面獨立 / 錯頁微調 ±1 頁",
     ),
     (
         "+ / - / 0 / * / L",
@@ -301,6 +306,11 @@ fn build_tab_image(l: &mut SettingsPageLayout, x: f32, y: f32, w: f32, cfg: &App
                 "高品質三次插值縮放 (Direct2D High Quality Cubic)",
                 ControlId::ToggleHqScale,
                 p.high_quality_scaling,
+            ),
+            (
+                "符合視窗／寬度／高度時放大較小的圖片（拉伸小圖）",
+                ControlId::ToggleStretchSmall,
+                v.stretch_small_images,
             ),
             (
                 "為雙頁模式使用單獨的封面（首頁獨立成頁）",

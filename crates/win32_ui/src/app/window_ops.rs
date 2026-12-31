@@ -139,6 +139,9 @@ impl AppController {
         self.page_cache.set_budget_bytes(budget, &pinned);
         self.gpu_cache.set_max_bytes(budget.min(512 * 1024 * 1024));
         self.apply_hdr_preference();
+        let now = self.now_ms();
+        self.viewport
+            .set_stretch_small_images(self.config.view.stretch_small_images, now);
         post_app_msg(self.hwnd, WM_APP_SYNC_TOPMOST);
         if let ViewMode::DoubleRtl { .. } | ViewMode::DoubleLtr { .. } = self.view_mode {
             let cover = self.config.view.double_page_cover_alone;
