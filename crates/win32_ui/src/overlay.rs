@@ -40,6 +40,7 @@ pub enum HitTarget {
     TopSlideshow,
     TopCopyTo,
     TopPin,
+    ToolbarBg,
     PillOpen,
     PillThumbs,
     PillZoomOut,
@@ -50,6 +51,7 @@ pub enum HitTarget {
     PillNext,
     PillScrubBar,
     PillPin,
+    PillBg,
     ThumbStripBg,
     ThumbItem(usize),
 }
@@ -175,10 +177,16 @@ impl OverlayLayout {
         if self.scrub_rect.w > 0.0 && self.scrub_rect.contains(x_dip, y_dip) {
             return HitTarget::PillScrubBar;
         }
+        if self.pill_rect.w > 0.0 && self.pill_rect.contains(x_dip, y_dip) {
+            return HitTarget::PillBg;
+        }
         if let Some(strip) = &self.thumb_strip
             && let Some(hit) = strip.hit_test(x_dip, y_dip)
         {
             return hit;
+        }
+        if self.toolbar_rect.h > 0.0 && self.toolbar_rect.contains(x_dip, y_dip) {
+            return HitTarget::ToolbarBg;
         }
         if self.titlebar_rect.h > 0.0 && self.titlebar_rect.contains(x_dip, y_dip) {
             return HitTarget::TitleDrag;
@@ -744,5 +752,41 @@ mod tests {
             assert!(strip.strip_rect.bottom() <= layout.pill_rect.y);
             assert!(!strip.items.is_empty());
         }
+    }
+
+    #[test]
+    fn pill_gaps_and_toolbar_background_do_not_leak_to_canvas() {
+        let cfg = AppConfig::default();
+        let model = sample_model();
+        let layout = OverlayLayout::compute(1280.0, 820.0, &model, &cfg);
+
+        let prev_btn = layout
+            .buttons
+            .iter()
+            .find(|b| b.target == HitTarget::PillPrev)
+            .unwrap();
+        let next_btn = layout
+            .buttons
+            .iter()
+            .find(|b| b.target == HitTarget::PillNext)
+            .unwrap();
+
+        // Midpoint of gap between `<` and `>` belongs to pill background, not canvas.
+        let gap_x = (prev_btn.rect.right() + next_btn.rect.x) * 0.5;
+        let mid_y = prev_btn.rect.y + prev_btn.rect.h * 0.5;
+        assert_eq!(layout.hit_test(gap_x, mid_y), HitTarget::PillBg);
+
+        // Left padding inside rounded pill bar is absorbed by PillBg.
+        assert_eq!(
+            layout.hit_test(layout.pill_rect.x + 2.0, mid_y),
+            HitTarget::PillBg
+        );
+
+        // Empty center of the top toolbar is absorbed by ToolbarBg.
+        let tb_y = layout.toolbar_rect.y + layout.toolbar_rect.h * 0.5;
+        assert_eq!(layout.hit_test(240.0, tb_y), HitTarget::ToolbarBg);
+
+        // Open canvas center still resolves to HitTarget::None.
+        assert_eq!(layout.hit_test(640.0, 410.0), HitTarget::None);
     }
 }

@@ -217,6 +217,7 @@ pub struct ThumbnailPool {
     completed_count: Arc<AtomicU64>,
     cancelled_count: Arc<AtomicU64>,
     job_tx: Option<Sender<ThumbnailJob>>,
+    job_rx: Receiver<ThumbnailJob>,
     result_rx: Receiver<ThumbnailResult>,
     workers: Vec<JoinHandle<()>>,
     in_flight: HashSet<(u64, usize)>,
@@ -255,6 +256,7 @@ impl ThumbnailPool {
             completed_count,
             cancelled_count,
             job_tx: Some(job_tx),
+            job_rx,
             result_rx,
             workers,
             in_flight: HashSet::new(),
@@ -277,12 +279,22 @@ impl ThumbnailPool {
         self.cancelled_count.load(Ordering::Relaxed)
     }
 
-    /// Cancels all queued and in-progress thumbnail jobs immediately via generation bump.
+    /// Cancels all queued and in-progress thumbnail jobs immediately via generation bump,
+    /// draining stale queued jobs so rapid navigation never starves the bounded queue.
     pub fn cancel_all(&mut self) -> u64 {
         self.in_flight.clear();
-        self.generation
+        let next = self
+            .generation
             .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1)
+            .saturating_add(1);
+        let mut drained = 0u64;
+        while self.job_rx.try_recv().is_ok() {
+            drained = drained.saturating_add(1);
+        }
+        if drained > 0 {
+            self.cancelled_count.fetch_add(drained, Ordering::Relaxed);
+        }
+        next
     }
 
     /// Enqueues a thumbnail generated directly from an already-decoded `PageCache` image

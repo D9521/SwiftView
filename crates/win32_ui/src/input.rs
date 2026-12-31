@@ -31,9 +31,9 @@ fn is_key_down(vk: u16) -> bool {
 pub fn handle_pointer_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => handle_mouse_move(unpack_xy(lparam)),
-        WM_LBUTTONDOWN => handle_lbutton_down(hwnd, unpack_xy(lparam)),
+        WM_LBUTTONDOWN => handle_left_button(hwnd, unpack_xy(lparam), LeftClickKind::Single),
         WM_LBUTTONUP => handle_lbutton_up(),
-        WM_LBUTTONDBLCLK => handle_lbutton_dblclk(hwnd, unpack_xy(lparam)),
+        WM_LBUTTONDBLCLK => handle_left_button(hwnd, unpack_xy(lparam), LeftClickKind::Double),
         WM_MBUTTONDOWN => {
             with_app(AppController::handle_middle_click);
         }
@@ -99,21 +99,128 @@ fn handle_mouse_move((x_px, y_px): (f32, f32)) {
     });
 }
 
-fn handle_lbutton_down(hwnd: HWND, (x_px, y_px): (f32, f32)) {
-    let alt = is_key_down(VK_MENU.0);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftClickKind {
+    Single,
+    Double,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftClickDispatch {
+    /// Invoke an overlay button/control click, optionally capturing the mouse for scrubbing.
+    OverlayClick { hit: HitTarget, capture: bool },
+    /// Absorb the click on non-interactive overlay chrome or guarded double-click targets.
+    Absorb,
+    /// Single click on the image canvas (pan or edge-turn).
+    CanvasSingleClick,
+    /// Double click on canvas: open file picker when empty, or invoke `double_click_action`.
+    CanvasDoubleClick { open_file_when_empty: bool },
+}
+
+/// Pure left-click dispatch policy shared by `WM_LBUTTONDOWN` and `WM_LBUTTONDBLCLK`.
+///
+/// With `CS_DBLCLKS` enabled on the main window, Windows translates every 2nd rapid click
+/// within the double-click window into `WM_LBUTTONDBLCLK`. Interactive overlay buttons treat
+/// double-clicks identically to single clicks so rapid clicks never drop, while window chrome
+/// buttons and overlay backgrounds absorb double-clicks without leaking to the canvas.
+#[must_use]
+pub(crate) const fn classify_left_click(
+    kind: LeftClickKind,
+    hit: HitTarget,
+    has_source: bool,
+) -> LeftClickDispatch {
+    match hit {
+        HitTarget::None => match kind {
+            LeftClickKind::Single => LeftClickDispatch::CanvasSingleClick,
+            LeftClickKind::Double => LeftClickDispatch::CanvasDoubleClick {
+                open_file_when_empty: !has_source,
+            },
+        },
+        HitTarget::TitleDrag
+        | HitTarget::ToolbarBg
+        | HitTarget::PillBg
+        | HitTarget::ThumbStripBg => LeftClickDispatch::Absorb,
+        HitTarget::WinFullscreen
+        | HitTarget::WinMinimize
+        | HitTarget::WinMaximize
+        | HitTarget::WinClose => match kind {
+            LeftClickKind::Single => LeftClickDispatch::OverlayClick {
+                hit,
+                capture: false,
+            },
+            LeftClickKind::Double => LeftClickDispatch::Absorb,
+        },
+        HitTarget::PillScrubBar => LeftClickDispatch::OverlayClick { hit, capture: true },
+        HitTarget::TopFile
+        | HitTarget::TopBookmark
+        | HitTarget::TopGroup
+        | HitTarget::TopZoom
+        | HitTarget::TopHdr
+        | HitTarget::TopImage
+        | HitTarget::TopSlideshow
+        | HitTarget::TopCopyTo
+        | HitTarget::TopPin
+        | HitTarget::PillOpen
+        | HitTarget::PillThumbs
+        | HitTarget::PillZoomOut
+        | HitTarget::PillZoomToggle
+        | HitTarget::PillZoomIn
+        | HitTarget::PillRotateCw
+        | HitTarget::PillPrev
+        | HitTarget::PillNext
+        | HitTarget::PillPin
+        | HitTarget::ThumbItem(_) => LeftClickDispatch::OverlayClick {
+            hit,
+            capture: false,
+        },
+    }
+}
+
+fn consume_context_menu_click(app: &mut AppController, x_dip: f32, y_dip: f32) -> bool {
+    let Some(menu) = app.context_menu.take() else {
+        return false;
+    };
+    if menu.contains(x_dip, y_dip) {
+        if let Some(cmd) = menu.on_click(x_dip, y_dip) {
+            app.handle_menu_command(cmd);
+        } else {
+            app.context_menu = Some(menu);
+        }
+    }
+    app.invalidate();
+    true
+}
+
+fn handle_canvas_single_click(
+    app: &mut AppController,
+    hwnd: HWND,
+    x_px: f32,
+    y_px: f32,
+    alt: bool,
+) {
+    if app.viewport.on_mouse_down(x_px, y_px, alt) {
+        // SAFETY: Capturing pointer for active canvas pan drag on valid main HWND.
+        unsafe { SetCapture(hwnd) };
+        return;
+    }
+    if !app.config.mouse.click_edges_to_turn || app.source.is_none() {
+        return;
+    }
+    let w_px = app.target.width_px as f32;
+    if x_px < w_px * 0.16 {
+        app.navigate_delta(-1, AlignOnOpen::Top);
+    } else if x_px > w_px * 0.84 {
+        app.navigate_delta(1, AlignOnOpen::Top);
+    }
+}
+
+fn handle_left_button(hwnd: HWND, (x_px, y_px): (f32, f32), kind: LeftClickKind) {
+    let alt = matches!(kind, LeftClickKind::Single) && is_key_down(VK_MENU.0);
     with_app(|app| {
         let scale = app.target.dpi / 96.0;
         let (x_dip, y_dip) = (x_px / scale, y_px / scale);
 
-        if let Some(menu) = app.context_menu.take() {
-            if menu.contains(x_dip, y_dip) {
-                if let Some(cmd) = menu.on_click(x_dip, y_dip) {
-                    app.handle_menu_command(cmd);
-                } else {
-                    app.context_menu = Some(menu);
-                }
-            }
-            app.invalidate();
+        if consume_context_menu_click(app, x_dip, y_dip) {
             return;
         }
 
@@ -121,23 +228,36 @@ fn handle_lbutton_down(hwnd: HWND, (x_px, y_px): (f32, f32)) {
             .last_layout
             .as_ref()
             .map_or(HitTarget::None, |l| l.hit_test(x_dip, y_dip));
-        if hit != HitTarget::None && hit != HitTarget::TitleDrag {
-            if hit == HitTarget::PillScrubBar {
-                unsafe { SetCapture(hwnd) };
+        match classify_left_click(kind, hit, app.source.is_some()) {
+            LeftClickDispatch::OverlayClick { hit, capture } => {
+                if capture {
+                    // SAFETY: Capturing pointer while scrubbing on valid main HWND.
+                    unsafe { SetCapture(hwnd) };
+                }
+                app.handle_hit_click(hit, x_dip);
             }
-            app.handle_hit_click(hit, x_dip);
-            return;
-        }
-        if app.viewport.on_mouse_down(x_px, y_px, alt) {
-            unsafe { SetCapture(hwnd) };
-            return;
-        }
-        if app.config.mouse.click_edges_to_turn && app.source.is_some() {
-            let w_px = app.target.width_px as f32;
-            if x_px < w_px * 0.16 {
-                app.navigate_delta(-1, AlignOnOpen::Top);
-            } else if x_px > w_px * 0.84 {
-                app.navigate_delta(1, AlignOnOpen::Top);
+            LeftClickDispatch::Absorb => {}
+            LeftClickDispatch::CanvasSingleClick => {
+                handle_canvas_single_click(app, hwnd, x_px, y_px, alt);
+            }
+            LeftClickDispatch::CanvasDoubleClick {
+                open_file_when_empty: true,
+            } => {
+                if let Some(path) = pick_open_file(hwnd) {
+                    app.open_path(&path);
+                }
+            }
+            LeftClickDispatch::CanvasDoubleClick {
+                open_file_when_empty: false,
+            } => {
+                let now = app.now_ms();
+                let action = app.viewport.on_double_click(
+                    x_px,
+                    y_px,
+                    app.config.mouse.double_click_action,
+                    now,
+                );
+                app.apply_viewport_action(action);
             }
         }
     });
@@ -148,34 +268,6 @@ fn handle_lbutton_up() {
     with_app(|app| {
         app.scrubbing = false;
         app.viewport.on_mouse_up();
-    });
-}
-
-fn handle_lbutton_dblclk(hwnd: HWND, (x_px, y_px): (f32, f32)) {
-    with_app(|app| {
-        if app.context_menu.take().is_some() {
-            app.invalidate();
-            return;
-        }
-        if app.source.is_none() {
-            if let Some(path) = pick_open_file(hwnd) {
-                app.open_path(&path);
-            }
-            return;
-        }
-        let scale = app.target.dpi / 96.0;
-        let hit = app
-            .last_layout
-            .as_ref()
-            .map_or(HitTarget::None, |l| l.hit_test(x_px / scale, y_px / scale));
-        if hit != HitTarget::None {
-            return;
-        }
-        let now = app.now_ms();
-        let action =
-            app.viewport
-                .on_double_click(x_px, y_px, app.config.mouse.double_click_action, now);
-        app.apply_viewport_action(action);
     });
 }
 
@@ -404,5 +496,187 @@ fn dispatch_zoom_or_tool_key(app: &mut AppController, vk: u16, shift: bool) {
         k if k == VK_INSERT.0 => app.handle_menu_command(MenuCommand::QuickCopyFirst),
         k if k == VK_DELETE.0 => app.delete_current_to_recycle_bin(),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use swiftview_core::config::AppConfig;
+    use swiftview_core::viewport::ViewMode;
+
+    use super::*;
+    use crate::overlay::{OverlayLayout, OverlayModel};
+
+    fn sample_layout() -> OverlayLayout {
+        let cfg = AppConfig::default();
+        let model = OverlayModel {
+            title_text: "page01.jpg [1/20]".to_owned(),
+            is_maximized: false,
+            is_fullscreen: false,
+            has_image: true,
+            page_index: 0,
+            total_pages: 20,
+            multipage_info: None,
+            view_mode: ViewMode::Single,
+            hdr_active: false,
+            bookmarked: false,
+            slideshow_active: false,
+            show_thumbs: true,
+            show_exif: false,
+            exif_lines: Vec::new(),
+            toast_text: None,
+            top_visible: true,
+            bottom_visible: true,
+            hovered: HitTarget::None,
+            scrub_hover_page: None,
+            thumb_scroll_start: Some(0),
+            thumb_names: Vec::new(),
+        };
+        OverlayLayout::compute(1280.0, 820.0, &model, &cfg)
+    }
+
+    #[test]
+    fn rapid_alternating_clicks_fire_every_time_on_interactive_buttons() {
+        let repeatable_targets = [
+            HitTarget::PillPrev,
+            HitTarget::PillNext,
+            HitTarget::PillZoomIn,
+            HitTarget::PillZoomOut,
+            HitTarget::PillZoomToggle,
+            HitTarget::PillRotateCw,
+            HitTarget::PillThumbs,
+            HitTarget::PillPin,
+            HitTarget::ThumbItem(3),
+            HitTarget::TopHdr,
+            HitTarget::TopSlideshow,
+            HitTarget::TopPin,
+        ];
+
+        // Windows CS_DBLCLKS delivers Single, Double, Single, Double... for rapid clicks.
+        let rapid_sequence = [
+            LeftClickKind::Single,
+            LeftClickKind::Double,
+            LeftClickKind::Single,
+            LeftClickKind::Double,
+            LeftClickKind::Single,
+            LeftClickKind::Double,
+            LeftClickKind::Single,
+            LeftClickKind::Double,
+            LeftClickKind::Single,
+            LeftClickKind::Double,
+        ];
+
+        for target in repeatable_targets {
+            let fired = rapid_sequence
+                .iter()
+                .filter(|&&kind| {
+                    classify_left_click(kind, target, true)
+                        == LeftClickDispatch::OverlayClick {
+                            hit: target,
+                            capture: false,
+                        }
+                })
+                .count();
+            assert_eq!(fired, rapid_sequence.len(), "dropped clicks on {target:?}");
+        }
+
+        // Scrub bar also accepts both Single and Double clicks with mouse capture enabled.
+        for kind in [LeftClickKind::Single, LeftClickKind::Double] {
+            assert_eq!(
+                classify_left_click(kind, HitTarget::PillScrubBar, true),
+                LeftClickDispatch::OverlayClick {
+                    hit: HitTarget::PillScrubBar,
+                    capture: true,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn pill_gap_and_overlay_backgrounds_absorb_clicks_without_canvas_leak() {
+        let layout = sample_layout();
+        let prev_btn = layout
+            .buttons
+            .iter()
+            .find(|b| b.target == HitTarget::PillPrev)
+            .unwrap();
+        let next_btn = layout
+            .buttons
+            .iter()
+            .find(|b| b.target == HitTarget::PillNext)
+            .unwrap();
+
+        let gap_x = (prev_btn.rect.right() + next_btn.rect.x) * 0.5;
+        let gap_y = prev_btn.rect.y + prev_btn.rect.h * 0.5;
+        let gap_hit = layout.hit_test(gap_x, gap_y);
+        assert_eq!(gap_hit, HitTarget::PillBg);
+
+        for bg in [
+            gap_hit,
+            HitTarget::ToolbarBg,
+            HitTarget::ThumbStripBg,
+            HitTarget::TitleDrag,
+        ] {
+            for has_source in [false, true] {
+                assert_eq!(
+                    classify_left_click(LeftClickKind::Single, bg, has_source),
+                    LeftClickDispatch::Absorb
+                );
+                assert_eq!(
+                    classify_left_click(LeftClickKind::Double, bg, has_source),
+                    LeftClickDispatch::Absorb
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_double_click_preserves_image_action_and_empty_open_dialog() {
+        let layout = sample_layout();
+        let canvas_hit = layout.hit_test(640.0, 410.0);
+        assert_eq!(canvas_hit, HitTarget::None);
+
+        assert_eq!(
+            classify_left_click(LeftClickKind::Single, canvas_hit, true),
+            LeftClickDispatch::CanvasSingleClick
+        );
+        assert_eq!(
+            classify_left_click(LeftClickKind::Double, canvas_hit, true),
+            LeftClickDispatch::CanvasDoubleClick {
+                open_file_when_empty: false,
+            }
+        );
+        assert_eq!(
+            classify_left_click(LeftClickKind::Double, canvas_hit, false),
+            LeftClickDispatch::CanvasDoubleClick {
+                open_file_when_empty: true,
+            }
+        );
+    }
+
+    #[test]
+    fn window_control_buttons_absorb_double_click_to_prevent_duplicate_actions() {
+        for btn in [
+            HitTarget::WinClose,
+            HitTarget::WinMaximize,
+            HitTarget::WinMinimize,
+            HitTarget::WinFullscreen,
+        ] {
+            assert_eq!(
+                classify_left_click(LeftClickKind::Single, btn, true),
+                LeftClickDispatch::OverlayClick {
+                    hit: btn,
+                    capture: false,
+                }
+            );
+            assert_eq!(
+                classify_left_click(LeftClickKind::Double, btn, true),
+                LeftClickDispatch::Absorb
+            );
+            assert_eq!(
+                classify_left_click(LeftClickKind::Double, btn, false),
+                LeftClickDispatch::Absorb
+            );
+        }
     }
 }

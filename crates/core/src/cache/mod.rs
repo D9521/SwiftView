@@ -226,6 +226,7 @@ pub struct PreloadPool {
     completed_count: Arc<AtomicU64>,
     cancelled_count: Arc<AtomicU64>,
     job_tx: Option<Sender<DecodeJob>>,
+    job_rx: Receiver<DecodeJob>,
     result_rx: Receiver<DecodeResult>,
     workers: Vec<JoinHandle<()>>,
     in_flight: HashSet<(u64, usize)>,
@@ -271,6 +272,7 @@ impl PreloadPool {
             completed_count,
             cancelled_count,
             job_tx: Some(job_tx),
+            job_rx,
             result_rx,
             workers,
             in_flight: HashSet::new(),
@@ -293,13 +295,22 @@ impl PreloadPool {
         self.cancelled_count.load(Ordering::Relaxed)
     }
 
-    /// Bumps generation so any queued/running work from previous pages is aborted.
+    /// Bumps generation and drains stale queued jobs so rapid page turns never hit a full queue.
     pub fn advance_generation(&mut self) -> u64 {
         self.in_flight.clear();
         self.pending_order.clear();
-        self.generation
+        let next = self
+            .generation
             .fetch_add(1, Ordering::AcqRel)
-            .saturating_add(1)
+            .saturating_add(1);
+        let mut drained = 0u64;
+        while self.job_rx.try_recv().is_ok() {
+            drained = drained.saturating_add(1);
+        }
+        if drained > 0 {
+            self.cancelled_count.fetch_add(drained, Ordering::Relaxed);
+        }
+        next
     }
 
     /// Enqueues a single page if not already in-flight under the current generation.

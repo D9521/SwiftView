@@ -223,7 +223,7 @@ unsafe fn forward_settings_msg(
             });
             Some(LRESULT(0))
         }
-        WM_LBUTTONDOWN => {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = unpack_xy(lparam);
             let close_h = with_app(|app| app.handle_settings_click(x, y)).flatten();
             if let Some(h) = close_h {

@@ -106,7 +106,11 @@ impl AppController {
             | HitTarget::PillScrubBar
             | HitTarget::PillPin
             | HitTarget::ThumbItem(_) => self.handle_pill_click(hit, x_dip),
-            HitTarget::None | HitTarget::TitleDrag | HitTarget::ThumbStripBg => {}
+            HitTarget::None
+            | HitTarget::TitleDrag
+            | HitTarget::ToolbarBg
+            | HitTarget::PillBg
+            | HitTarget::ThumbStripBg => {}
         }
     }
 
