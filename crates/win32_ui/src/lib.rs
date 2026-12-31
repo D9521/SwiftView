@@ -9,6 +9,7 @@ pub mod overlay;
 pub mod renderer;
 pub mod self_verify;
 pub mod settings;
+pub mod thumb_strip;
 pub mod widgets;
 pub mod window;
 

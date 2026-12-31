@@ -113,6 +113,7 @@ impl AppController {
             self.hdr_active = next_hdr;
             let dpi = self.target.dpi;
             self.gpu_cache.clear();
+            self.thumb_gpu_cache.clear();
             self.page_cache.clear();
             if let Ok(new_target) =
                 WindowSwapTarget::create(&self.gfx, self.hwnd, dpi, self.hdr_active)

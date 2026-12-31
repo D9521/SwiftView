@@ -106,7 +106,7 @@ impl AppController {
             | HitTarget::PillScrubBar
             | HitTarget::PillPin
             | HitTarget::ThumbItem(_) => self.handle_pill_click(hit, x_dip),
-            HitTarget::None | HitTarget::TitleDrag => {}
+            HitTarget::None | HitTarget::TitleDrag | HitTarget::ThumbStripBg => {}
         }
     }
 
@@ -190,10 +190,7 @@ impl AppController {
                     self.open_path(&path);
                 }
             }
-            HitTarget::PillThumbs => {
-                self.show_thumbs = !self.show_thumbs;
-                self.invalidate();
-            }
+            HitTarget::PillThumbs => self.set_show_thumbs(!self.show_thumbs),
             HitTarget::PillZoomOut => {
                 let a = self.viewport.zoom_step_center(false);
                 self.apply_viewport_action(a);
@@ -226,7 +223,7 @@ impl AppController {
                 self.mark_config_dirty();
                 self.invalidate();
             }
-            HitTarget::ThumbItem(idx) => self.navigate_to(idx, AlignOnOpen::Top),
+            HitTarget::ThumbItem(idx) => self.navigate_from_thumb_click(idx),
             _ => {}
         }
     }
@@ -402,10 +399,7 @@ impl AppController {
                 self.show_exif = !self.show_exif;
                 self.invalidate();
             }
-            MenuCommand::ToggleThumbs => {
-                self.show_thumbs = !self.show_thumbs;
-                self.invalidate();
-            }
+            MenuCommand::ToggleThumbs => self.set_show_thumbs(!self.show_thumbs),
             MenuCommand::ToggleHdr => self.toggle_hdr(),
             MenuCommand::ToggleBookmark => self.toggle_current_bookmark(),
             MenuCommand::ToggleAlwaysOnTop => {

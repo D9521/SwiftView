@@ -39,7 +39,7 @@ use windows::core::{PCWSTR, Result as WinResult, w};
 
 use crate::app::{
     AppController, IS_FULLSCREEN_FLAG, WM_APP_DECODE_READY, WM_APP_SYNC_TOPMOST,
-    WM_APP_TOGGLE_FULLSCREEN,
+    WM_APP_THUMB_READY, WM_APP_TOGGLE_FULLSCREEN,
 };
 use crate::input::{handle_key_down, handle_pointer_msg, unpack_xy};
 use crate::overlay::HitTarget;
@@ -317,6 +317,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_DPICHANGED => handle_dpi_changed_msg(hwnd, wparam, lparam),
         WM_APP_DECODE_READY => {
             with_app(AppController::on_decode_ready);
+            LRESULT(0)
+        }
+        WM_APP_THUMB_READY => {
+            with_app(AppController::on_thumb_ready);
             LRESULT(0)
         }
         WM_APP_TOGGLE_FULLSCREEN => {

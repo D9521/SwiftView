@@ -12,6 +12,7 @@ use crate::overlay::{
     BOTTOM_REVEAL_ZONE_DIP, HitTarget, OverlayLayout, OverlayModel, TOP_REVEAL_ZONE_DIP,
 };
 use crate::renderer::DrawImageParams;
+use crate::thumb_strip::ThumbRenderCtx;
 use crate::widgets::{RectF, UiPainter, rgba_u8};
 
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +37,9 @@ impl AppController {
         self.sync_surface_size(cw, ch, dpi);
 
         let (w_dip, h_dip) = self.target.size_dip();
+        if self.show_thumbs {
+            self.schedule_visible_thumbnails();
+        }
         let model = self.build_overlay_model(h_dip);
         let layout = OverlayLayout::compute(w_dip, h_dip, &model, &self.config);
 
@@ -55,7 +59,14 @@ impl AppController {
         }
 
         if let Ok(painter) = UiPainter::new(&self.target.dc) {
-            layout.draw(&painter, &self.fmts, &model);
+            let mut thumb_ctx = ThumbRenderCtx {
+                source_id: self.source_id,
+                cache: &mut self.thumb_cache,
+                gpu_cache: &mut self.thumb_gpu_cache,
+                show_checkerboard: self.config.view.show_alpha_checkerboard,
+                viewport_dip: (w_dip, h_dip),
+            };
+            layout.draw(&painter, &self.fmts, &model, Some(&mut thumb_ctx));
             if let Some(menu) = &self.context_menu {
                 menu.draw(&painter, &self.fmts);
             }
@@ -241,6 +252,7 @@ impl AppController {
 
     pub fn handle_device_lost(&mut self) {
         self.gpu_cache.clear();
+        self.thumb_gpu_cache.clear();
         if self.gfx.recreate_device().is_err() {
             return;
         }
@@ -419,6 +431,7 @@ impl AppController {
             bottom_visible,
             hovered: self.hovered,
             scrub_hover_page,
+            thumb_scroll_start: self.thumb_scroll_start,
             thumb_names,
         }
     }
@@ -430,8 +443,9 @@ impl AppController {
         if !self.show_thumbs {
             return Vec::new();
         }
-        let start = self.current_index.saturating_sub(12);
-        let end = (self.current_index + 16).min(src.len());
+        let anchor = self.thumb_scroll_start.unwrap_or(self.current_index);
+        let start = anchor.saturating_sub(20);
+        let end = anchor.saturating_add(24).min(src.len());
         (start..end)
             .filter_map(|i| src.entries().get(i).map(|e| (i, e.display_name.clone())))
             .collect()

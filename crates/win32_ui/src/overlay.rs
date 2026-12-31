@@ -6,17 +6,20 @@ use swiftview_core::config::AppConfig;
 use swiftview_core::viewport::ViewMode;
 
 use crate::icons::IconKind;
+use crate::thumb_strip::{
+    ThumbRenderCtx, ThumbStripLayout, compute_thumb_strip_layout, draw_thumb_strip,
+};
 use crate::widgets::{
     COLOR_ACCENT, COLOR_DIVIDER, COLOR_HUD_BG, COLOR_PILL_BG, COLOR_PILL_BORDER, COLOR_TEXT,
-    COLOR_TEXT_HOVER, COLOR_TEXT_MUTED, COLOR_TITLEBAR, COLOR_TOOLBAR, RectF, UiPainter,
-    UiTextFormats, rgba_u8,
+    COLOR_TEXT_HOVER, COLOR_TITLEBAR, COLOR_TOOLBAR, RectF, UiPainter, UiTextFormats,
 };
+
+pub use crate::thumb_strip::THUMB_STRIP_H_DIP;
 
 pub const TITLEBAR_H_DIP: f32 = 34.0;
 pub const TOOLBAR_H_DIP: f32 = 32.0;
 pub const BASE_PILL_H_DIP: f32 = 48.0;
 pub const PILL_MARGIN_BOTTOM_DIP: f32 = 18.0;
-pub const THUMB_STRIP_H_DIP: f32 = 92.0;
 pub const TOP_REVEAL_ZONE_DIP: f32 = 76.0;
 pub const BOTTOM_REVEAL_ZONE_DIP: f32 = 108.0;
 
@@ -47,6 +50,7 @@ pub enum HitTarget {
     PillNext,
     PillScrubBar,
     PillPin,
+    ThumbStripBg,
     ThumbItem(usize),
 }
 
@@ -82,6 +86,7 @@ pub struct OverlayModel {
     pub bottom_visible: bool,
     pub hovered: HitTarget,
     pub scrub_hover_page: Option<(usize, f32)>,
+    pub thumb_scroll_start: Option<usize>,
     pub thumb_names: Vec<(usize, String)>,
 }
 
@@ -93,9 +98,8 @@ pub struct OverlayLayout {
     pub pill_rect: RectF,
     pub pill_sep_xs: [f32; 2],
     pub scrub_rect: RectF,
-    pub thumb_strip_rect: Option<RectF>,
+    pub thumb_strip: Option<ThumbStripLayout>,
     pub buttons: Vec<OverlayButton>,
-    pub thumb_items: Vec<(usize, RectF)>,
 }
 
 impl OverlayLayout {
@@ -131,10 +135,22 @@ impl OverlayLayout {
             (RectF::default(), RectF::default(), [0.0, 0.0])
         };
 
-        let (thumb_strip_rect, thumb_items) = if model.show_thumbs && model.total_pages > 0 {
-            build_thumb_strip(width_dip, height_dip, pill_rect.y, model)
+        let top_clearance = if model.top_visible {
+            toolbar_rect.bottom()
         } else {
-            (None, Vec::new())
+            titlebar_rect.bottom()
+        };
+        let thumb_strip = if model.show_thumbs && model.total_pages > 0 {
+            compute_thumb_strip_layout(
+                width_dip,
+                top_clearance,
+                pill_rect.y,
+                model.page_index,
+                model.total_pages,
+                model.thumb_scroll_start,
+            )
+        } else {
+            None
         };
 
         Self {
@@ -144,9 +160,8 @@ impl OverlayLayout {
             pill_rect,
             pill_sep_xs,
             scrub_rect,
-            thumb_strip_rect,
+            thumb_strip,
             buttons,
-            thumb_items,
         }
     }
 
@@ -160,10 +175,10 @@ impl OverlayLayout {
         if self.scrub_rect.w > 0.0 && self.scrub_rect.contains(x_dip, y_dip) {
             return HitTarget::PillScrubBar;
         }
-        for &(idx, rect) in &self.thumb_items {
-            if rect.contains(x_dip, y_dip) {
-                return HitTarget::ThumbItem(idx);
-            }
+        if let Some(strip) = &self.thumb_strip
+            && let Some(hit) = strip.hit_test(x_dip, y_dip)
+        {
+            return hit;
         }
         if self.titlebar_rect.h > 0.0 && self.titlebar_rect.contains(x_dip, y_dip) {
             return HitTarget::TitleDrag;
@@ -180,10 +195,18 @@ impl OverlayLayout {
         ((frac * (total_pages - 1) as f32).round() as usize).min(total_pages - 1)
     }
 
-    pub fn draw(&self, p: &UiPainter<'_>, fmts: &UiTextFormats, model: &OverlayModel) {
+    pub fn draw(
+        &self,
+        p: &UiPainter<'_>,
+        fmts: &UiTextFormats,
+        model: &OverlayModel,
+        thumb_ctx: Option<&mut ThumbRenderCtx<'_>>,
+    ) {
         self.draw_titlebar(p, fmts, model);
         self.draw_toolbar(p, fmts, model);
-        self.draw_thumb_strip(p, fmts, model);
+        if let Some(strip) = &self.thumb_strip {
+            draw_thumb_strip(strip, self.width_dip, p, fmts, model, thumb_ctx);
+        }
         self.draw_pill_bar(p, fmts, model);
         self.draw_exif_hud(p, fmts, model);
         self.draw_toast(p, fmts, model);
@@ -327,49 +350,6 @@ impl OverlayLayout {
             p.fill_rounded(badge_rect, 12.0, COLOR_HUD_BG);
             p.stroke_rounded(badge_rect, 12.0, 1.0, COLOR_ACCENT);
             p.draw_text(&label, badge_rect, &fmts.small_center, COLOR_TEXT_HOVER);
-        }
-    }
-
-    fn draw_thumb_strip(&self, p: &UiPainter<'_>, fmts: &UiTextFormats, model: &OverlayModel) {
-        let Some(strip_r) = self.thumb_strip_rect else {
-            return;
-        };
-        p.fill_rounded(strip_r, 10.0, COLOR_HUD_BG);
-        p.stroke_rounded(strip_r, 10.0, 1.0, COLOR_PILL_BORDER);
-
-        for &(idx, rect) in &self.thumb_items {
-            let selected = idx == model.page_index;
-            let hovered = model.hovered == HitTarget::ThumbItem(idx);
-            let bg = if selected {
-                rgba_u8(0x3B, 0x99, 0xFC, 58)
-            } else if hovered {
-                rgba_u8(0xFF, 0xFF, 0xFF, 24)
-            } else {
-                rgba_u8(0x2D, 0x2D, 0x2D, 255)
-            };
-            p.fill_rounded(rect, 6.0, bg);
-            if selected {
-                p.stroke_rounded(rect, 6.0, 1.5, COLOR_ACCENT);
-            }
-            let num_label = format!("{}", idx + 1);
-            p.draw_text(
-                &num_label,
-                RectF::new(rect.x, rect.y + 8.0, rect.w, 28.0),
-                &fmts.normal_center,
-                if selected {
-                    COLOR_TEXT_HOVER
-                } else {
-                    COLOR_TEXT
-                },
-            );
-            if let Some((_, name)) = model.thumb_names.iter().find(|(i, _)| *i == idx) {
-                p.draw_text(
-                    name,
-                    RectF::new(rect.x + 4.0, rect.bottom() - 22.0, rect.w - 8.0, 18.0),
-                    &fmts.small_center,
-                    COLOR_TEXT_MUTED,
-                );
-            }
         }
     }
 
@@ -640,38 +620,6 @@ fn push_pill_left_groups(
     (x, seps)
 }
 
-fn build_thumb_strip(
-    width_dip: f32,
-    _height_dip: f32,
-    pill_top_y: f32,
-    model: &OverlayModel,
-) -> (Option<RectF>, Vec<(usize, RectF)>) {
-    let strip_w = (width_dip - 36.0).clamp(260.0, 860.0);
-    let strip_x = ((width_dip - strip_w) * 0.5).max(8.0);
-    let strip_y = (pill_top_y - THUMB_STRIP_H_DIP - 10.0).max(TITLEBAR_H_DIP + 36.0);
-    let strip_rect = RectF::new(strip_x, strip_y, strip_w, THUMB_STRIP_H_DIP);
-
-    let item_w = 82.0;
-    let gap = 8.0;
-    let max_slots = ((strip_w - 16.0) / (item_w + gap)).floor().max(1.0) as usize;
-    let half = max_slots / 2;
-    let start = model
-        .page_index
-        .saturating_sub(half)
-        .min(model.total_pages.saturating_sub(max_slots));
-    let end = (start + max_slots).min(model.total_pages);
-
-    let mut items = Vec::with_capacity(end.saturating_sub(start));
-    for (slot, page_idx) in (start..end).enumerate() {
-        let rx = strip_x + 8.0 + slot as f32 * (item_w + gap);
-        items.push((
-            page_idx,
-            RectF::new(rx, strip_y + 10.0, item_w, THUMB_STRIP_H_DIP - 20.0),
-        ));
-    }
-    (Some(strip_rect), items)
-}
-
 const fn is_caption_button(t: HitTarget) -> bool {
     matches!(
         t,
@@ -737,6 +685,7 @@ mod tests {
             bottom_visible: true,
             hovered: HitTarget::None,
             scrub_hover_page: None,
+            thumb_scroll_start: None,
             thumb_names: Vec::new(),
         }
     }
@@ -777,5 +726,23 @@ mod tests {
             .find(|b| b.target == HitTarget::PillOpen)
             .unwrap();
         assert!(open_btn.rect.w >= 38.0 && open_btn.rect.h >= 38.0);
+    }
+
+    #[test]
+    fn expanded_thumb_strip_fits_cleanly_in_narrow_and_standard_windows() {
+        let cfg = AppConfig::default();
+        let mut model = sample_model();
+        model.show_thumbs = true;
+        model.total_pages = 80;
+        model.page_index = 35;
+
+        for (w, h) in [(520.0, 360.0), (1280.0, 820.0)] {
+            let layout = OverlayLayout::compute(w, h, &model, &cfg);
+            let strip = layout.thumb_strip.as_ref().unwrap();
+            assert!(strip.strip_rect.x >= 0.0 && strip.strip_rect.right() <= w + 0.5);
+            assert!(strip.strip_rect.y >= layout.toolbar_rect.bottom());
+            assert!(strip.strip_rect.bottom() <= layout.pill_rect.y);
+            assert!(!strip.items.is_empty());
+        }
     }
 }

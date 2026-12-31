@@ -3,6 +3,7 @@
 
 mod commands;
 mod render_pass;
+mod thumbs;
 mod window_ops;
 
 use std::collections::HashMap;
@@ -11,7 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
-use swiftview_core::cache::{PageCache, PreloadPool, PreloadWindow};
+use swiftview_core::cache::{
+    DEFAULT_THUMB_CACHE_MAX_BYTES, DEFAULT_THUMB_CACHE_MAX_ENTRIES, PageCache, PreloadPool,
+    PreloadWindow, ThumbnailCache, ThumbnailPool,
+};
 use swiftview_core::config::{AppConfig, DefaultViewPreset, DefaultZoomPreset};
 use swiftview_core::source::{ImageSource, open_source_sorted};
 use swiftview_core::viewport::{
@@ -30,11 +34,15 @@ use crate::graphics::{GraphicsContext, WindowSwapTarget};
 use crate::overlay::{HitTarget, OverlayLayout};
 use crate::renderer::GpuTextureCache;
 use crate::settings::SettingsWindow;
+use crate::thumb_strip::{
+    DEFAULT_THUMB_GPU_MAX_BYTES, DEFAULT_THUMB_GPU_MAX_ENTRIES, ThumbGpuCache,
+};
 use crate::widgets::UiTextFormats;
 
 pub const WM_APP_DECODE_READY: u32 = WM_APP + 1;
 pub const WM_APP_TOGGLE_FULLSCREEN: u32 = WM_APP + 2;
 pub const WM_APP_SYNC_TOPMOST: u32 = WM_APP + 3;
+pub const WM_APP_THUMB_READY: u32 = WM_APP + 4;
 pub static IS_FULLSCREEN_FLAG: AtomicBool = AtomicBool::new(false);
 pub const TIMER_ANIMATION: usize = 1;
 pub const TIMER_SLIDESHOW: usize = 2;
@@ -48,9 +56,12 @@ pub struct AppController {
     pub target: WindowSwapTarget,
     pub fmts: UiTextFormats,
     pub gpu_cache: GpuTextureCache,
+    pub thumb_gpu_cache: ThumbGpuCache,
     pub config: AppConfig,
     pub page_cache: PageCache,
+    pub thumb_cache: ThumbnailCache,
     pub preload_pool: Option<PreloadPool>,
+    pub thumb_pool: Option<ThumbnailPool>,
     pub viewport: ViewportController,
 
     pub source: Option<Arc<dyn ImageSource>>,
@@ -66,6 +77,7 @@ pub struct AppController {
     pub multipage_idx: usize,
     pub enter_multipage_at_end: bool,
     pub show_thumbs: bool,
+    pub thumb_scroll_start: Option<usize>,
     pub show_exif: bool,
     pub slideshow_active: bool,
     pub is_fullscreen: bool,
@@ -91,14 +103,9 @@ pub struct AppController {
 
 impl AppController {
     pub fn new(hwnd: HWND, dpi: f32) -> WinResult<Self> {
-        let mut gfx = GraphicsContext::new()?;
         let config = AppConfig::load_or_default();
-        let hdr_active = config.performance.enable_hdr && gfx.is_hdr_supported_for_hwnd(hwnd);
-        let target = WindowSwapTarget::create(&gfx, hwnd, dpi, hdr_active)?;
-        gfx.sync_max_tile_size(&target.dc);
-        let fmts = UiTextFormats::new(&gfx.dwrite_factory)?;
-        let page_cache = PageCache::new(config.cache_budget_bytes());
-        let gpu_budget = config.cache_budget_bytes().min(512 * 1024 * 1024);
+        let (gfx, target, fmts, hdr_active) = init_graphics_surface(hwnd, dpi, &config)?;
+        let (page_cache, gpu_cache, thumb_cache, thumb_gpu_cache) = build_initial_caches(&config);
         let last_saved_toml = config.serialize_pretty().unwrap_or_default();
         let strip_gap = config.view.strip_gap_px as f32;
         let viewport = build_initial_viewport(&target, &config);
@@ -113,10 +120,13 @@ impl AppController {
             gfx,
             target,
             fmts,
-            gpu_cache: GpuTextureCache::new(16, gpu_budget),
+            gpu_cache,
+            thumb_gpu_cache,
             config,
             page_cache,
+            thumb_cache,
             preload_pool: None,
+            thumb_pool: None,
             viewport,
             source: None,
             source_id: 0,
@@ -130,6 +140,7 @@ impl AppController {
             multipage_idx: 0,
             enter_multipage_at_end: false,
             show_thumbs: false,
+            thumb_scroll_start: None,
             show_exif: false,
             slideshow_active: false,
             is_fullscreen: false,
@@ -240,12 +251,13 @@ impl AppController {
             let _k1 = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
             let _k2 = KillTimer(Some(self.hwnd), TIMER_SLIDESHOW);
         }
+        self.release_thumb_gpu_on_minimize();
         if self.config.performance.release_gpu_on_minimize {
             let pinned = self.pinned_keys();
             self.gpu_cache.clear();
             self.page_cache.trim_keep_pinned(&pinned);
-            self.gfx.flush_deferred_releases();
         }
+        self.gfx.flush_deferred_releases();
     }
 
     /// Restores active timers and preload window cleanly when returning from minimized state.
@@ -267,6 +279,9 @@ impl AppController {
             }
         }
         self.request_current_window();
+        if self.show_thumbs {
+            self.schedule_visible_thumbnails();
+        }
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>) {
@@ -306,6 +321,7 @@ impl AppController {
         self.source_id = self.source_id.saturating_add(1);
         self.page_cache.remove_source(prev_id);
         self.gpu_cache.remove_source(prev_id);
+        self.clear_thumb_resources_for_source(prev_id);
         self.page_dims.clear();
 
         let total = arc_src.len();
@@ -326,6 +342,9 @@ impl AppController {
             self.mark_config_dirty();
         }
         self.request_current_window();
+        if self.show_thumbs {
+            self.schedule_visible_thumbnails();
+        }
         self.invalidate();
     }
 
@@ -371,7 +390,8 @@ impl AppController {
                             .update_page_dims(res.index, w, h, self.strip_scroll_y);
                     self.strip_scroll_y = (self.strip_scroll_y + delta).max(0.0);
                     self.page_cache
-                        .insert(res.source_id, res.index, img, &pinned);
+                        .insert(res.source_id, res.index, Arc::clone(&img), &pinned);
+                    self.maybe_enqueue_decoded_thumb(res.source_id, res.index, img);
                     if res.index == self.current_index && self.enter_multipage_at_end {
                         self.align_entered_multipage_end();
                     }
@@ -402,6 +422,7 @@ impl AppController {
         }
         let clamped = index.min(src.len().saturating_sub(1));
         self.current_index = clamped;
+        self.thumb_scroll_start = None;
         self.pending_align = align;
         self.anim_frame_idx = 0;
         self.multipage_idx = 0;
@@ -415,6 +436,9 @@ impl AppController {
         self.sync_viewport_for_current();
         self.update_animation_timer();
         self.request_current_window();
+        if self.show_thumbs {
+            self.schedule_visible_thumbnails();
+        }
         self.invalidate();
     }
 
@@ -532,6 +556,35 @@ fn make_decode_wake_cb(hwnd: HWND) -> Arc<dyn Fn() + Send + Sync> {
         let h = HWND(hwnd_raw as *mut core::ffi::c_void);
         let _ok = unsafe { PostMessageW(Some(h), WM_APP_DECODE_READY, WPARAM(0), LPARAM(0)) };
     })
+}
+
+fn init_graphics_surface(
+    hwnd: HWND,
+    dpi: f32,
+    cfg: &AppConfig,
+) -> WinResult<(GraphicsContext, WindowSwapTarget, UiTextFormats, bool)> {
+    let mut gfx = GraphicsContext::new()?;
+    let hdr_active = cfg.performance.enable_hdr && gfx.is_hdr_supported_for_hwnd(hwnd);
+    let target = WindowSwapTarget::create(&gfx, hwnd, dpi, hdr_active)?;
+    gfx.sync_max_tile_size(&target.dc);
+    let fmts = UiTextFormats::new(&gfx.dwrite_factory)?;
+    Ok((gfx, target, fmts, hdr_active))
+}
+
+fn build_initial_caches(
+    cfg: &AppConfig,
+) -> (PageCache, GpuTextureCache, ThumbnailCache, ThumbGpuCache) {
+    let budget = cfg.cache_budget_bytes();
+    let gpu_budget = budget.min(512 * 1024 * 1024);
+    (
+        PageCache::new(budget),
+        GpuTextureCache::new(16, gpu_budget),
+        ThumbnailCache::new(
+            DEFAULT_THUMB_CACHE_MAX_ENTRIES,
+            DEFAULT_THUMB_CACHE_MAX_BYTES,
+        ),
+        ThumbGpuCache::new(DEFAULT_THUMB_GPU_MAX_ENTRIES, DEFAULT_THUMB_GPU_MAX_BYTES),
+    )
 }
 
 fn build_initial_viewport(target: &WindowSwapTarget, cfg: &AppConfig) -> ViewportController {

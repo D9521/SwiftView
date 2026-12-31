@@ -195,6 +195,18 @@ fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
         if app.rmb_down {
             app.rmb_used_for_zoom = true;
         }
+        let scale = app.target.dpi / 96.0;
+        let (x_dip, y_dip) = (pt.x as f32 / scale, pt.y as f32 / scale);
+        let over_thumb_strip = !zoom_mod
+            && app.show_thumbs
+            && app
+                .last_layout
+                .as_ref()
+                .and_then(|l| l.thumb_strip.as_ref())
+                .is_some_and(|s| s.strip_rect.contains(x_dip, y_dip));
+        if over_thumb_strip && app.scroll_thumb_strip_by_wheel(delta) {
+            return;
+        }
         if app.view_mode == ViewMode::Strip && !zoom_mod {
             let step = app.config.mouse.wheel_scroll_step_px as f32;
             let shift = -(delta as f32 / 120.0) * step;

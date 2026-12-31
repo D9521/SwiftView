@@ -1,5 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod thumb_downsample;
+pub mod thumbnails;
+
+pub use thumb_downsample::{
+    ThumbnailFrame, compute_thumb_dimensions, downsample_frame_to_thumbnail,
+};
+pub use thumbnails::{
+    DEFAULT_THUMB_CACHE_MAX_BYTES, DEFAULT_THUMB_CACHE_MAX_ENTRIES, DEFAULT_THUMB_MAX_EDGE,
+    ThumbnailCache, ThumbnailPool, ThumbnailResult, ThumbnailScheduleRequest, ThumbnailState,
+};
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +93,14 @@ impl PageCache {
     #[must_use]
     pub fn contains(&self, source_id: u64, index: usize) -> bool {
         self.entries.contains_key(&(source_id, index))
+    }
+
+    /// Returns a cached image without mutating LRU recency (used for thumbnail reuse).
+    #[must_use]
+    pub fn peek(&self, source_id: u64, index: usize) -> Option<Arc<DecodedImage>> {
+        self.entries
+            .get(&(source_id, index))
+            .map(|entry| Arc::clone(&entry.image))
     }
 
     pub fn insert(
