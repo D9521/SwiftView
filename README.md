@@ -4,7 +4,7 @@
 
 **極致輕量、毫秒秒開、零廣告的 Windows 原生圖片與漫畫瀏覽器**
 
-[![Version](https://img.shields.io/badge/version-v0.3.0-3B99FC?style=flat-square)](https://github.com/D9521/SwiftView/releases)
+[![Version](https://img.shields.io/badge/version-v0.3.1-3B99FC?style=flat-square)](https://github.com/D9521/SwiftView/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square)](#下載與使用)
 [![Tech](https://img.shields.io/badge/stack-Rust%20%2B%20Win32%20%2B%20Direct2D-DEA584?style=flat-square)](#為什麼選擇-swiftview)
 [![License](https://img.shields.io/badge/license-MIT-58D68D?style=flat-square)](Cargo.toml)
@@ -23,7 +23,7 @@
 **SwiftView** 用 **100% 純 Rust ＋ Windows 原生 Win32 / Direct2D 1.1 / DXGI** 從零打造，沒有 Electron、沒有 WebView、沒有任何廣告與連網行為：
 
 - **雙擊秒開**：冷啟動不到 **90 毫秒**，空載只吃約 **24 MB** 記憶體，整個軟體就一個約 **4.1 MB** 的單一執行檔。
-- **看漫畫超順手**：免解壓直接讀 **ZIP / CBZ / 7z / CB7 / RAR / CBR**，自動自然排序（`2.jpg` 排在 `10.jpg` 前面），支援 `[` / `]` 一鍵切換上／下一個資料夾或壓縮檔，並提供單頁、日漫 RTL／LTR 雙頁（封面獨立、左右頁對調、錯頁 ±1 頁微調與寬圖跨頁）與條漫連續捲動。
+- **看漫畫超順手**：免解壓直接讀 **ZIP / CBZ / 7z / CB7 / RAR / CBR**，自動自然排序（`2.jpg` 排在 `10.jpg` 前面），支援 `[` / `]` 一鍵切換上／下一個資料夾或壓縮檔、展開底部**真實縮圖預覽條（支援滾輪橫向瀏覽與點擊跳頁）**，並提供單頁、日漫 RTL／LTR 雙頁（封面獨立、左右頁對調、錯頁 ±1 頁微調與寬圖跨頁）與條漫連續捲動。
 - **對硬體溫柔**：閒置時 CPU **0%**、最小化自動暫停動畫並釋放非必要顯存、記憶體快取與 VRAM 皆設硬上限，設定檔採防抖比對寫入，不傷 SSD。
 - **高畫質不發糊**：原生 Per-Monitor V2 HiDPI（125% / 150% / 200% 依然銳利）、內嵌 ICC 色彩管理、超長條漫自動紋理切片（超過 `8192px` 不黑屏）、預設精準 SDR 並支援 HDR 螢幕切換。
 
@@ -61,7 +61,7 @@
 
 ## 下載與使用
 
-1. 前往 [**GitHub Releases**](https://github.com/D9521/SwiftView/releases) 下載最新版本的 `SwiftView-v0.3.0-windows-x64.zip`。
+1. 前往 [**GitHub Releases**](https://github.com/D9521/SwiftView/releases) 下載最新版本的 `SwiftView-v0.3.1-windows-x64.zip`。
 2. 解壓縮後直接執行 `swiftview.exe`（綠色免安裝，無須任何額外執行環境；內附 `fonts/` 更紗黑體 UI 字體包，系統未安裝字體時會自動透過 DirectWrite 離線載入，無須管理員權限）。
 3. **設為系統預設看圖軟體**：按 `F5` 開啟設定 → 點選「關聯副檔名」→ 點擊右側「系統預設程式設定」，在 Windows 設定中指定 SwiftView 即可。
 4. **設定檔位置**：`%LOCALAPPDATA%\SwiftView\config.toml`（可於設定視窗內一鍵匯出備份或開啟資料夾）。
@@ -107,7 +107,7 @@ cargo test --workspace
 # 2. 編譯最佳化 Release 執行檔（產出 target\release\swiftview.exe）
 cargo build --release
 
-# 3. 打包含更紗黑體 UI（SIL OFL 1.1）的 GitHub Release 綠色版 ZIP（產出 dist\SwiftView-v0.3.0-windows-x64.zip）
+# 3. 打包含更紗黑體 UI（SIL OFL 1.1）的 GitHub Release 綠色版 ZIP（產出 dist\SwiftView-v0.3.1-windows-x64.zip）
 .\scripts\package-release.ps1 -SkipBuild
 ```
 
