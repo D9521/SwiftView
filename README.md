@@ -61,7 +61,7 @@
 ## 下載與使用
 
 1. 前往 [**GitHub Releases**](https://github.com/D9521/SwiftView/releases) 下載最新版本的 `SwiftView-v0.2.0-windows-x64.zip`。
-2. 解壓縮後直接執行 `swiftview.exe`（綠色免安裝，無須任何額外執行環境）。
+2. 解壓縮後直接執行 `swiftview.exe`（綠色免安裝，無須任何額外執行環境；內附 `fonts/` 更紗黑體 UI 字體包，系統未安裝字體時會自動透過 DirectWrite 離線載入，無須管理員權限）。
 3. **設為系統預設看圖軟體**：按 `F5` 開啟設定 → 點選「關聯副檔名」→ 點擊右側「系統預設程式設定」，在 Windows 設定中指定 SwiftView 即可。
 4. **設定檔位置**：`%LOCALAPPDATA%\SwiftView\config.toml`（可於設定視窗內一鍵匯出備份或開啟資料夾）。
 
@@ -105,6 +105,9 @@ cargo test --workspace
 
 # 2. 編譯最佳化 Release 執行檔（產出 target\release\swiftview.exe）
 cargo build --release
+
+# 3. 打包含更紗黑體 UI（SIL OFL 1.1）的 GitHub Release 綠色版 ZIP（產出 dist\SwiftView-v0.2.0-windows-x64.zip）
+.\scripts\package-release.ps1 -SkipBuild
 ```
 
 更多產品定位與開發規格請參閱 [PRODUCT.md](PRODUCT.md)。

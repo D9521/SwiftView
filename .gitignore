@@ -1,4 +1,8 @@
 /target
+/dist
+fonts/*.ttf
+fonts/*.otf
+fonts/*.ttc
 **/*.rs.bk
 *.pdb
 *.log

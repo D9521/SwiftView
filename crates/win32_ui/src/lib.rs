@@ -1,5 +1,6 @@
 pub mod app;
 pub mod context_menu;
+pub mod fonts;
 pub mod graphics;
 pub mod icons;
 pub mod input;

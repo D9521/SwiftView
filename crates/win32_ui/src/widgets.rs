@@ -10,12 +10,12 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteFontCollection,
-    IDWriteTextFormat,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextFormat,
 };
-use windows::core::{BOOL, PCWSTR, Result as WinResult};
+use windows::core::{PCWSTR, Result as WinResult};
 use windows_numerics::Vector2;
 
+use crate::fonts::{FontSource, ResolvedUiFont, resolve_ui_font};
 use crate::icons::{IconKind, draw_icon};
 
 // Exact BandiView Dark Design Tokens
@@ -89,68 +89,12 @@ impl RectF {
     }
 }
 
-/// Preferred UI font families in priority order: Sarasa UI (更紗黑體 UI) first to match
-/// SwiftView's Traditional Chinese (`zh-TW`) interface, followed by other Sarasa UI / Gothic
-/// variants and built-in Windows UI fallbacks when Sarasa is not installed.
-pub const UI_FONT_FAMILY_CANDIDATES: &[&str] = &[
-    "Sarasa UI TC",
-    "Sarasa UI HC",
-    "Sarasa UI CL",
-    "Sarasa UI SC",
-    "Sarasa UI J",
-    "Sarasa UI K",
-    "Sarasa Gothic TC",
-    "Sarasa Gothic SC",
-    "Microsoft JhengHei UI",
-    "Segoe UI",
-];
-
-const FALLBACK_UI_FONT_FAMILY: &str = "Microsoft JhengHei UI";
-
-/// Resolves the highest-priority UI font family installed in the system DirectWrite collection.
-#[must_use]
-pub fn resolve_ui_font_family(dwrite: &IDWriteFactory) -> &'static str {
-    let mut collection: Option<IDWriteFontCollection> = None;
-    // SAFETY: Standard DirectWrite system font collection query with `check_for_updates = false`.
-    if unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }.is_err() {
-        return FALLBACK_UI_FONT_FAMILY;
-    }
-    let Some(collection) = collection else {
-        return FALLBACK_UI_FONT_FAMILY;
-    };
-    select_first_available_font(UI_FONT_FAMILY_CANDIDATES, |name| {
-        font_family_exists(&collection, name)
-    })
-}
-
-fn select_first_available_font(
-    candidates: &[&'static str],
-    mut exists: impl FnMut(&str) -> bool,
-) -> &'static str {
-    candidates
-        .iter()
-        .copied()
-        .find(|name| exists(name))
-        .unwrap_or(FALLBACK_UI_FONT_FAMILY)
-}
-
-fn font_family_exists(collection: &IDWriteFontCollection, family_name: &str) -> bool {
-    let utf16: Vec<u16> = family_name
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut index = 0_u32;
-    let mut exists = BOOL(0);
-    // SAFETY: NUL-terminated UTF-16 font family name passed to DirectWrite `FindFamilyName`.
-    let res = unsafe { collection.FindFamilyName(PCWSTR(utf16.as_ptr()), &mut index, &mut exists) };
-    res.is_ok() && exists.as_bool()
-}
-
 /// Device-independent DirectWrite text formats shared by overlay, menus, and F5 settings.
 /// Single-line formats enforce `DWRITE_TRIMMING_GRANULARITY_CHARACTER` ellipsis (`overflow: elide`),
 /// and multi-line formats enforce clean word wrapping so text never overflows or collides.
 pub struct UiTextFormats {
     pub font_family: &'static str,
+    pub font_source: FontSource,
     pub small_left: IDWriteTextFormat,
     pub small_center: IDWriteTextFormat,
     pub normal_left: IDWriteTextFormat,
@@ -163,33 +107,66 @@ pub struct UiTextFormats {
 
 impl UiTextFormats {
     pub fn new(dwrite: &IDWriteFactory) -> WinResult<Self> {
-        let font_family = resolve_ui_font_family(dwrite);
+        let resolved = resolve_ui_font(dwrite);
+        Self::from_resolved(dwrite, &resolved)
+    }
+
+    pub fn from_resolved(dwrite: &IDWriteFactory, font: &ResolvedUiFont) -> WinResult<Self> {
         Ok(Self {
-            font_family,
-            small_left: make_format(dwrite, font_family, 12.0, false, AlignH::Left, true, true)?,
+            font_family: font.family_name,
+            font_source: font.source,
+            small_left: make_format(
+                dwrite,
+                font,
+                TextFormatSpec::single(12.0, false, AlignH::Left),
+            )?,
             small_center: make_format(
                 dwrite,
-                font_family,
-                12.5,
-                false,
-                AlignH::Center,
-                true,
-                true,
+                font,
+                TextFormatSpec::single(12.5, false, AlignH::Center),
             )?,
-            normal_left: make_format(dwrite, font_family, 13.0, false, AlignH::Left, true, true)?,
+            normal_left: make_format(
+                dwrite,
+                font,
+                TextFormatSpec::single(13.0, false, AlignH::Left),
+            )?,
             normal_center: make_format(
                 dwrite,
-                font_family,
-                13.5,
-                false,
-                AlignH::Center,
-                true,
-                true,
+                font,
+                TextFormatSpec::single(13.5, false, AlignH::Center),
             )?,
-            right_small: make_format(dwrite, font_family, 12.0, false, AlignH::Right, true, true)?,
-            bold_left: make_format(dwrite, font_family, 16.0, true, AlignH::Left, true, true)?,
-            hud_left: make_format(dwrite, font_family, 12.5, false, AlignH::Left, false, true)?,
-            wrap_muted: make_format(dwrite, font_family, 12.0, false, AlignH::Left, false, false)?,
+            right_small: make_format(
+                dwrite,
+                font,
+                TextFormatSpec::single(12.0, false, AlignH::Right),
+            )?,
+            bold_left: make_format(
+                dwrite,
+                font,
+                TextFormatSpec::single(16.0, true, AlignH::Left),
+            )?,
+            hud_left: make_format(
+                dwrite,
+                font,
+                TextFormatSpec {
+                    size: 12.5,
+                    bold: false,
+                    align_h: AlignH::Left,
+                    center_v: false,
+                    elide_single_line: true,
+                },
+            )?,
+            wrap_muted: make_format(
+                dwrite,
+                font,
+                TextFormatSpec {
+                    size: 12.0,
+                    bold: false,
+                    align_h: AlignH::Left,
+                    center_v: false,
+                    elide_single_line: false,
+                },
+            )?,
         })
     }
 }
@@ -201,21 +178,39 @@ enum AlignH {
     Right,
 }
 
-fn make_format(
-    dwrite: &IDWriteFactory,
-    font_family: &str,
+#[derive(Clone, Copy)]
+struct TextFormatSpec {
     size: f32,
     bold: bool,
     align_h: AlignH,
     center_v: bool,
     elide_single_line: bool,
+}
+
+impl TextFormatSpec {
+    const fn single(size: f32, bold: bool, align_h: AlignH) -> Self {
+        Self {
+            size,
+            bold,
+            align_h,
+            center_v: true,
+            elide_single_line: true,
+        }
+    }
+}
+
+fn make_format(
+    dwrite: &IDWriteFactory,
+    resolved: &ResolvedUiFont,
+    spec: TextFormatSpec,
 ) -> WinResult<IDWriteTextFormat> {
-    let font: Vec<u16> = font_family
+    let font: Vec<u16> = resolved
+        .family_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     let locale: Vec<u16> = "zh-TW\0".encode_utf16().collect();
-    let weight = if bold {
+    let weight = if spec.bold {
         DWRITE_FONT_WEIGHT_SEMI_BOLD
     } else {
         DWRITE_FONT_WEIGHT_NORMAL
@@ -224,15 +219,15 @@ fn make_format(
     let fmt = unsafe {
         dwrite.CreateTextFormat(
             PCWSTR(font.as_ptr()),
-            None,
+            resolved.collection.as_ref(),
             weight,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            size,
+            spec.size,
             PCWSTR(locale.as_ptr()),
         )?
     };
-    let text_align = match align_h {
+    let text_align = match spec.align_h {
         AlignH::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
         AlignH::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
         AlignH::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -240,12 +235,12 @@ fn make_format(
     // SAFETY: Configuring alignment, wrapping, and ellipsis trimming on newly created text format.
     unsafe {
         fmt.SetTextAlignment(text_align)?;
-        fmt.SetParagraphAlignment(if center_v {
+        fmt.SetParagraphAlignment(if spec.center_v {
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         } else {
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR
         })?;
-        if elide_single_line {
+        if spec.elide_single_line {
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             if let Ok(sign) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
                 let trim = DWRITE_TRIMMING {
@@ -587,7 +582,13 @@ impl<'a> UiPainter<'a> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory};
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFontCollection,
+    };
+
+    use crate::fonts::{
+        FontSource, SARASA_UI_CANDIDATES, SYSTEM_FALLBACK_CANDIDATES, font_family_exists,
+    };
 
     use super::*;
 
@@ -601,34 +602,19 @@ mod tests {
     }
 
     #[test]
-    fn font_selection_prefers_sarasa_ui_tc_and_falls_back_in_order() {
-        let picked = select_first_available_font(UI_FONT_FAMILY_CANDIDATES, |name| {
-            matches!(name, "Sarasa UI TC" | "Microsoft JhengHei UI")
-        });
-        assert_eq!(picked, "Sarasa UI TC");
-
-        let picked_sc = select_first_available_font(UI_FONT_FAMILY_CANDIDATES, |name| {
-            matches!(name, "Sarasa UI SC" | "Microsoft JhengHei UI")
-        });
-        assert_eq!(picked_sc, "Sarasa UI SC");
-
-        let picked_fallback = select_first_available_font(UI_FONT_FAMILY_CANDIDATES, |_| false);
-        assert_eq!(picked_fallback, FALLBACK_UI_FONT_FAMILY);
-    }
-
-    #[test]
     fn directwrite_ui_text_formats_bind_resolved_sarasa_ui_family() {
         // SAFETY: Creating a shared DirectWrite factory for headless typography verification.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
             .expect("DWriteCreateFactory must succeed on Windows");
         let fmts = UiTextFormats::new(&dwrite).expect("UiTextFormats::new must succeed");
 
+        let is_known = SARASA_UI_CANDIDATES.contains(&fmts.font_family)
+            || SYSTEM_FALLBACK_CANDIDATES.contains(&fmts.font_family);
         assert!(
-            UI_FONT_FAMILY_CANDIDATES.contains(&fmts.font_family),
-            "resolved font '{}' must come from candidate list",
+            is_known,
+            "resolved font '{}' must come from candidate lists",
             fmts.font_family
         );
-        // Verify all 8 shared UI text formats actually use the resolved font family.
         for fmt in [
             &fmts.small_left,
             &fmts.small_center,
@@ -642,7 +628,6 @@ mod tests {
             assert_eq!(read_format_family_name(fmt), fmts.font_family);
         }
 
-        // If any Sarasa UI font is installed in this system, Sarasa UI must be chosen over fallback.
         let mut collection: Option<IDWriteFontCollection> = None;
         // SAFETY: Querying system font collection in test.
         unsafe { dwrite.GetSystemFontCollection(&mut collection, false) }
@@ -651,6 +636,7 @@ mod tests {
             && font_family_exists(&col, "Sarasa UI TC")
         {
             assert_eq!(fmts.font_family, "Sarasa UI TC");
+            assert_eq!(fmts.font_source, FontSource::SystemSarasa);
         }
     }
 }
