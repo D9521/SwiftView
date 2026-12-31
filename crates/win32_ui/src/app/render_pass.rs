@@ -93,7 +93,6 @@ impl AppController {
             .and_then(|r_idx| self.page_cache.get(self.source_id, r_idx));
 
         let rect = self.viewport.content_rect();
-        self.maybe_draw_checkerboard(rect);
         let params = DrawPageParams {
             vp_px: (self.target.width_px as f32, self.target.height_px as f32),
             dpi: self.target.dpi,
@@ -131,11 +130,13 @@ impl AppController {
         }
     }
 
-    fn maybe_draw_checkerboard(&self, rect: ContentRect) {
-        if self.config.view.show_alpha_checkerboard
-            && let Ok(p) = UiPainter::new(&self.target.dc)
-        {
+    fn maybe_draw_checkerboard(&self, rect: ContentRect, has_alpha: bool) {
+        if !has_alpha || !self.config.view.show_alpha_checkerboard {
+            return;
+        }
+        if let Ok(p) = UiPainter::new(&self.target.dc) {
             let inv = 1.0 / (self.target.dpi / 96.0).max(0.5);
+            let vp_dip = self.target.size_dip();
             p.draw_checkerboard(
                 RectF::new(
                     rect.x * inv,
@@ -143,6 +144,7 @@ impl AppController {
                     rect.width * inv,
                     rect.height * inv,
                 ),
+                vp_dip,
                 12.0,
             );
         }
@@ -202,6 +204,8 @@ impl AppController {
         let Some(frame) = img.frames.get(frame_idx) else {
             return;
         };
+        let frame_has_alpha = frame.has_alpha;
+        self.maybe_draw_checkerboard(dest, frame_has_alpha);
         if let Ok(gpu_img) = self.gpu_cache.get_or_upload(
             (self.source_id, page_idx, frame_idx),
             &self.target.dc,

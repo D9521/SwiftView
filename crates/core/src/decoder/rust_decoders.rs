@@ -11,7 +11,7 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
     MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgb8, apply_icc_rgba8,
-    gray_alpha8_to_bgra8_premul, gray8_to_bgra8_premul, rgb8_to_bgra8_premul,
+    detect_has_alpha, gray_alpha8_to_bgra8_premul, gray8_to_bgra8_premul, rgb8_to_bgra8_premul,
     rgba8_to_bgra8_premul, validate_dimensions,
 };
 
@@ -47,27 +47,28 @@ pub fn decode_png(
     raw.truncate(out_info.buffer_size());
 
     let mut has_icc = false;
-    let pixels = match out_info.color_type {
+    let (pixels, may_have_alpha) = match out_info.color_type {
         ColorType::Rgba => {
             if let Some(icc) = &icc_profile {
                 has_icc = apply_icc_rgba8(&mut raw, icc);
             }
-            rgba8_to_bgra8_premul(&raw)
+            (rgba8_to_bgra8_premul(&raw), true)
         }
         ColorType::Rgb => {
             if let Some(icc) = &icc_profile {
                 has_icc = apply_icc_rgb8(&mut raw, icc);
             }
-            rgb8_to_bgra8_premul(&raw)
+            (rgb8_to_bgra8_premul(&raw), false)
         }
-        ColorType::Grayscale => gray8_to_bgra8_premul(&raw),
-        ColorType::GrayscaleAlpha => gray_alpha8_to_bgra8_premul(&raw),
+        ColorType::Grayscale => (gray8_to_bgra8_premul(&raw), false),
+        ColorType::GrayscaleAlpha => (gray_alpha8_to_bgra8_premul(&raw), true),
         ColorType::Indexed => {
             return Err(DecodeError::InvalidData(
                 "unexpected unexpanded indexed PNG".to_owned(),
             ));
         }
     };
+    let has_alpha = may_have_alpha && detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
 
     let mut frame = DecodedFrame {
         width: out_info.width,
@@ -75,6 +76,7 @@ pub fn decode_png(
         format: PixelFormat::Bgra8Premul,
         pixels,
         delay_ms: 0,
+        has_alpha,
     };
     apply_exif_orientation(&mut frame, exif.orientation);
 
@@ -115,27 +117,28 @@ pub fn decode_jpeg(
     let cs = decoder.output_colorspace().unwrap_or(ColorSpace::RGB);
 
     let mut has_icc = false;
-    let pixels = match cs {
+    let (pixels, may_have_alpha) = match cs {
         ColorSpace::RGB => {
             if let Some(icc) = &icc_profile {
                 has_icc = apply_icc_rgb8(&mut raw, icc);
             }
-            rgb8_to_bgra8_premul(&raw)
+            (rgb8_to_bgra8_premul(&raw), false)
         }
         ColorSpace::RGBA => {
             if let Some(icc) = &icc_profile {
                 has_icc = apply_icc_rgba8(&mut raw, icc);
             }
-            rgba8_to_bgra8_premul(&raw)
+            (rgba8_to_bgra8_premul(&raw), true)
         }
-        ColorSpace::Luma => gray8_to_bgra8_premul(&raw),
-        ColorSpace::LumaA => gray_alpha8_to_bgra8_premul(&raw),
+        ColorSpace::Luma => (gray8_to_bgra8_premul(&raw), false),
+        ColorSpace::LumaA => (gray_alpha8_to_bgra8_premul(&raw), true),
         other => {
             return Err(DecodeError::InvalidData(format!(
                 "unsupported JPEG colorspace {other:?}, fallback to WIC"
             )));
         }
     };
+    let has_alpha = may_have_alpha && detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
 
     let mut frame = DecodedFrame {
         width,
@@ -143,6 +146,7 @@ pub fn decode_jpeg(
         format: PixelFormat::Bgra8Premul,
         pixels,
         delay_ms: 0,
+        has_alpha,
     };
     apply_exif_orientation(&mut frame, exif.orientation);
 
@@ -183,12 +187,16 @@ pub fn decode_jxl(
         }
     }
 
+    let pixels = rgba8_to_bgra8_premul(&rgba);
+    let has_alpha =
+        !matches!(channels, 1 | 3) && detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
     let mut frame = DecodedFrame {
         width: u32::try_from(fb.width()).unwrap_or(width),
         height: u32::try_from(fb.height()).unwrap_or(height),
         format: PixelFormat::Bgra8Premul,
-        pixels: rgba8_to_bgra8_premul(&rgba),
+        pixels,
         delay_ms: 0,
+        has_alpha,
     };
     apply_exif_orientation(&mut frame, exif.orientation);
 
@@ -284,12 +292,15 @@ pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, Decod
         blend_gif_frame(&mut canvas, canvas_w as usize, canvas_h as usize, frame);
 
         let delay_ms = u32::from(frame.delay).saturating_mul(10);
+        let pixels = rgba8_to_bgra8_premul(&canvas);
+        let has_alpha = detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
         let decoded = DecodedFrame {
             width: canvas_w,
             height: canvas_h,
             format: PixelFormat::Bgra8Premul,
-            pixels: rgba8_to_bgra8_premul(&canvas),
+            pixels,
             delay_ms: if delay_ms == 0 { 100 } else { delay_ms },
+            has_alpha,
         };
         total_bytes = total_bytes.saturating_add(decoded.byte_size());
         frames.push(decoded);

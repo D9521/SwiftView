@@ -16,13 +16,27 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, PixelFormat, apply_exif_orientation,
-    validate_dimensions,
+    detect_has_alpha, validate_dimensions,
 };
+
+/// RAII guard for MTA COM apartment. Placed AFTER COM interface fields in `WicContext` so
+/// Rust's deterministic field-drop order releases `IWICImagingFactory` BEFORE `CoUninitialize`.
+struct ComMtaGuard(bool);
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances the `CoInitializeEx` call made in `WicContext::new_mta` after all
+            // COM interface fields declared earlier in `WicContext` have been released.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 /// Thread-affine MTA COM + `IWICImagingFactory` owner.
 pub struct WicContext {
     factory: IWICImagingFactory,
-    owns_com: bool,
+    _com_guard: ComMtaGuard,
 }
 
 impl WicContext {
@@ -43,18 +57,19 @@ impl WicContext {
             )));
         };
 
+        let com_guard = ComMtaGuard(owns_com);
+
         // SAFETY: Standard in-proc WIC factory creation after COM initialization.
         let factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| {
-                    if owns_com {
-                        // SAFETY: Balances successful `CoInitializeEx` on early error.
-                        unsafe { CoUninitialize() };
-                    }
                     DecodeError::WicFailed(format!("Create IWICImagingFactory failed: {e}"))
                 })?;
 
-        Ok(Self { factory, owns_com })
+        Ok(Self {
+            factory,
+            _com_guard: com_guard,
+        })
     }
 
     pub fn decode_bytes(
@@ -94,15 +109,6 @@ impl WicContext {
             exif,
             has_icc: false,
         })
-    }
-}
-
-impl Drop for WicContext {
-    fn drop(&mut self) {
-        if self.owns_com {
-            // SAFETY: Balances the `CoInitializeEx` call made in `new_mta`.
-            unsafe { CoUninitialize() };
-        }
     }
 }
 
@@ -157,11 +163,13 @@ fn convert_wic_frame(
     unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels) }
         .map_err(|e| DecodeError::WicFailed(format!("CopyPixels: {e}")))?;
 
+    let has_alpha = detect_has_alpha(pixel_format, &pixels);
     Ok(DecodedFrame {
         width,
         height,
         format: pixel_format,
         pixels,
         delay_ms: 0,
+        has_alpha,
     })
 }

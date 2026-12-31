@@ -212,7 +212,7 @@ impl Default for ViewConfig {
             pin_bottom_bar: true,
             pill_scale: PillScale::Standard,
             show_title_details: true,
-            show_alpha_checkerboard: false,
+            show_alpha_checkerboard: true,
             show_toast: true,
             strip_gap_px: 8,
             canvas_bg_rgb: [0x1E, 0x1E, 0x1E],
@@ -458,5 +458,6 @@ pin_top_bar = false
         let cfg: AppConfig = toml::from_str(legacy).unwrap();
         assert!(!cfg.view.pin_top_bar);
         assert!(!cfg.view.stretch_small_images);
+        assert!(cfg.view.show_alpha_checkerboard);
     }
 }

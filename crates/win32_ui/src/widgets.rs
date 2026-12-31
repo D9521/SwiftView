@@ -488,23 +488,41 @@ impl<'a> UiPainter<'a> {
         }
     }
 
-    /// Draws subtle dark checkerboard behind transparent images when enabled.
-    pub fn draw_checkerboard(&self, rect: RectF, cell: f32) {
-        let c1 = rgba_u8(0x2B, 0x2B, 0x2B, 255);
-        let c2 = rgba_u8(0x39, 0x39, 0x39, 255);
-        self.fill_rect(rect, c1);
+    /// Draws subtle dark checkerboard behind transparent images, clipped strictly to the visible
+    /// viewport so zoomed-in or tall strip images never waste off-screen GPU fill calls.
+    pub fn draw_checkerboard(&self, rect: RectF, viewport_dip: (f32, f32), cell: f32) {
+        let vis_l = rect.x.max(0.0);
+        let vis_t = rect.y.max(0.0);
+        let vis_r = rect.right().min(viewport_dip.0);
+        let vis_b = rect.bottom().min(viewport_dip.1);
+        if vis_r <= vis_l || vis_b <= vis_t {
+            return;
+        }
+        let clipped = RectF::new(vis_l, vis_t, vis_r - vis_l, vis_b - vis_t);
+        let c1 = rgba_u8(0x28, 0x28, 0x28, 255);
+        let c2 = rgba_u8(0x36, 0x36, 0x36, 255);
+        self.fill_rect(clipped, c1);
+
         let step = cell.max(8.0);
-        let cols = (rect.w / step).ceil() as usize;
-        let rows = (rect.h / step).ceil() as usize;
-        for row in 0..rows.min(180) {
-            let y = rect.y + row as f32 * step;
-            let h = (rect.bottom() - y).min(step);
-            for col in 0..cols.min(240) {
-                if (row + col) % 2 == 1 {
-                    let x = rect.x + col as f32 * step;
-                    let w = (rect.right() - x).min(step);
-                    self.fill_rect(RectF::new(x, y, w, h), c2);
-                }
+        let col_start = ((vis_l - rect.x) / step).floor().max(0.0) as usize;
+        let col_end =
+            (((vis_r - rect.x) / step).ceil().max(0.0) as usize).min(col_start.saturating_add(320));
+        let row_start = ((vis_t - rect.y) / step).floor().max(0.0) as usize;
+        let row_end =
+            (((vis_b - rect.y) / step).ceil().max(0.0) as usize).min(row_start.saturating_add(240));
+
+        for row in row_start..row_end {
+            let y0 = (rect.y + row as f32 * step).max(vis_t);
+            let y1 = (rect.y + (row + 1) as f32 * step).min(vis_b);
+            let first_col = if (row + col_start).is_multiple_of(2) {
+                col_start.saturating_add(1)
+            } else {
+                col_start
+            };
+            for col in (first_col..col_end).step_by(2) {
+                let x0 = (rect.x + col as f32 * step).max(vis_l);
+                let x1 = (rect.x + (col + 1) as f32 * step).min(vis_r);
+                self.fill_rect(RectF::new(x0, y0, x1 - x0, y1 - y0), c2);
             }
         }
     }

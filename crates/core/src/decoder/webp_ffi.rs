@@ -11,7 +11,7 @@ use libwebp_sys::{
 
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
-    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgba8,
+    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgba8, detect_has_alpha,
     rgba8_to_bgra8_premul, validate_dimensions,
 };
 
@@ -140,12 +140,14 @@ fn decode_webp_frames(
         let delay_ms = u32::try_from(timestamp.saturating_sub(prev_ts).max(0)).unwrap_or(0);
         prev_ts = timestamp;
 
+        let has_alpha = detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
         let mut frame = DecodedFrame {
             width: info.canvas_width,
             height: info.canvas_height,
             format: PixelFormat::Bgra8Premul,
             pixels,
             delay_ms,
+            has_alpha,
         };
         if info.frame_count <= 1 {
             apply_exif_orientation(&mut frame, exif.orientation);

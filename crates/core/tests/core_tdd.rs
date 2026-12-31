@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use swiftview_core::cache::{PageCache, PreloadPool};
 use swiftview_core::config::{EdgeTurnDebounce, MouseConfig, WheelBehavior};
+use swiftview_core::decoder::pixel::detect_has_alpha;
 use swiftview_core::decoder::{
     DecodeOptions, DecodedFrame, DecodedImage, ExifSummary, HybridDecoder, ImageDecoder,
     PixelFormat, WicContext,
@@ -131,6 +132,7 @@ fn make_synthetic_image(w: u32, h: u32) -> Arc<DecodedImage> {
             format: PixelFormat::Bgra8Premul,
             pixels: vec![0x80; bytes],
             delay_ms: 0,
+            has_alpha: false,
         }],
         decoder_name: "synthetic",
         exif: ExifSummary::default(),
@@ -734,4 +736,42 @@ fn viewport_stretch_small_images_bounds_fit_modes_without_blocking_custom_zoom()
     vp.set_zoom_mode(ZoomMode::FitWindow, 90);
     vp.set_content(2560.0, 1440.0, AlignOnOpen::Center, 100);
     assert!((vp.zoom() - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn alpha_detection_distinguishes_opaque_and_transparent_images() {
+    let decoder = HybridDecoder;
+    let wic = WicContext::new_mta().unwrap();
+    let opts = DecodeOptions::default();
+
+    let opaque_png = make_png_bytes(8, 8, [100, 150, 200, 255]).unwrap();
+    let opaque_img = decoder
+        .decode(&opaque_png, Some("png"), opts, Some(&wic))
+        .unwrap();
+    assert!(!opaque_img.has_alpha());
+    assert!(!opaque_img.primary_frame().unwrap().has_alpha);
+
+    let semi_png = make_png_bytes(8, 8, [100, 150, 200, 128]).unwrap();
+    let semi_img = decoder
+        .decode(&semi_png, Some("png"), opts, Some(&wic))
+        .unwrap();
+    assert!(semi_img.has_alpha());
+    assert!(semi_img.primary_frame().unwrap().has_alpha);
+
+    let jpg_img = decoder
+        .decode(MIN_JPEG_1X1, Some("jpg"), opts, Some(&wic))
+        .unwrap();
+    assert!(!jpg_img.has_alpha());
+
+    let bmp_bytes = make_bmp_bytes(4, 4, [20, 40, 60]);
+    let bmp_img = decoder
+        .decode(&bmp_bytes, Some("bmp"), opts, Some(&wic))
+        .unwrap();
+    assert!(!bmp_img.has_alpha());
+
+    // RGBA16F half-float alpha check: 0x3C00 == 1.0 (opaque), 0x3800 == 0.5 (translucent).
+    let opaque_f16 = [0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C, 0x00, 0x3C];
+    let semi_f16 = [0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x38];
+    assert!(!detect_has_alpha(PixelFormat::Rgba16F, &opaque_f16));
+    assert!(detect_has_alpha(PixelFormat::Rgba16F, &semi_f16));
 }

@@ -67,6 +67,7 @@ pub enum MenuCommand {
     ToggleHdr = 1309,
     ToggleBookmark = 1310,
     ToggleAlwaysOnTop = 1311,
+    ToggleCheckerboard = 1312,
     RevealInExplorer = 1401,
     CopyPath = 1402,
     CopyImage = 1404,
@@ -550,7 +551,11 @@ pub fn show_zoom_menu(
     run_popup_menu(hwnd, &items)
 }
 
-pub fn show_image_menu(hwnd: HWND, show_exif: bool) -> Option<MenuSelection> {
+pub fn show_image_menu(
+    hwnd: HWND,
+    show_exif: bool,
+    show_checkerboard: bool,
+) -> Option<MenuSelection> {
     let items = vec![
         menu_item(MenuCommand::RotateCw, "順時針旋轉 90° (R)", false),
         menu_item(MenuCommand::RotateCcw, "逆時針旋轉 90°", false),
@@ -559,6 +564,11 @@ pub fn show_image_menu(hwnd: HWND, show_exif: bool) -> Option<MenuSelection> {
         menu_item(MenuCommand::FlipV, "垂直翻轉 (V)", false),
         menu_item(MenuCommand::ResetTransform, "重設旋轉與翻轉", false),
         sep_item(),
+        menu_item(
+            MenuCommand::ToggleCheckerboard,
+            "透明圖片深色棋盤格背景",
+            show_checkerboard,
+        ),
         menu_item(
             MenuCommand::ToggleExif,
             "顯示 EXIF / 資訊浮層 (Tab)",
@@ -691,6 +701,7 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
         1309 => MenuCommand::ToggleHdr,
         1310 => MenuCommand::ToggleBookmark,
         1311 => MenuCommand::ToggleAlwaysOnTop,
+        1312 => MenuCommand::ToggleCheckerboard,
         1401 => MenuCommand::RevealInExplorer,
         1402 => MenuCommand::CopyPath,
         1404 => MenuCommand::CopyImage,

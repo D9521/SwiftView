@@ -51,6 +51,7 @@ pub struct DecodedFrame {
     pub format: PixelFormat,
     pub pixels: Vec<u8>,
     pub delay_ms: u32,
+    pub has_alpha: bool,
 }
 
 impl DecodedFrame {
@@ -133,6 +134,11 @@ impl DecodedImage {
     #[must_use]
     pub fn is_animated(&self) -> bool {
         self.frames.len() > 1
+    }
+
+    #[must_use]
+    pub fn has_alpha(&self) -> bool {
+        self.frames.iter().any(|f| f.has_alpha)
     }
 
     #[must_use]
@@ -247,6 +253,19 @@ pub fn apply_icc_rgb8(rgb: &mut [u8], icc_bytes: &[u8]) -> bool {
     }
     rgb.copy_from_slice(&out);
     true
+}
+
+/// Returns `true` if any pixel in `pixels` has an alpha channel strictly below fully opaque.
+#[must_use]
+pub fn detect_has_alpha(format: PixelFormat, pixels: &[u8]) -> bool {
+    match format {
+        PixelFormat::Bgra8Premul => pixels.as_chunks::<4>().0.iter().any(|px| px[3] < 255),
+        PixelFormat::Rgba16F => pixels.as_chunks::<8>().0.iter().any(|px| {
+            // IEEE 754 binary16 `1.0` is `0x3C00`; anything below `1.0` or negative is translucent.
+            let alpha_bits = u16::from_le_bytes([px[6], px[7]]);
+            alpha_bits < 0x3C00 || (alpha_bits & 0x8000) != 0
+        }),
+    }
 }
 
 #[inline]

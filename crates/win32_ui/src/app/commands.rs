@@ -49,6 +49,7 @@ impl AppController {
             slideshow_active: self.slideshow_active,
             bookmarked,
             show_exif: self.show_exif,
+            show_checkerboard: self.config.view.show_alpha_checkerboard,
             always_on_top: self.config.general.always_on_top,
             sort_order: self.config.general.sort_order,
         };
@@ -158,7 +159,11 @@ impl AppController {
             }
             HitTarget::TopHdr => self.toggle_hdr(),
             HitTarget::TopImage => {
-                if let Some(sel) = show_image_menu(self.hwnd, self.show_exif) {
+                if let Some(sel) = show_image_menu(
+                    self.hwnd,
+                    self.show_exif,
+                    self.config.view.show_alpha_checkerboard,
+                ) {
                     self.handle_menu_selection(sel);
                 }
             }
@@ -289,6 +294,7 @@ impl AppController {
             | MenuCommand::ToggleHdr
             | MenuCommand::ToggleBookmark
             | MenuCommand::ToggleAlwaysOnTop
+            | MenuCommand::ToggleCheckerboard
             | MenuCommand::ToggleSlideshow => self.handle_transform_toggle_cmd(cmd),
             _ => self.handle_file_clipboard_cmd(cmd),
         }
@@ -406,6 +412,16 @@ impl AppController {
                     "已啟用最上層顯示"
                 } else {
                     "已取消最上層顯示"
+                });
+            }
+            MenuCommand::ToggleCheckerboard => {
+                let on = !self.config.view.show_alpha_checkerboard;
+                self.config.view.show_alpha_checkerboard = on;
+                self.mark_config_dirty();
+                self.show_toast(if on {
+                    "透明棋盤格背景：已開啟"
+                } else {
+                    "透明棋盤格背景：已關閉"
                 });
             }
             MenuCommand::ToggleSlideshow => self.toggle_slideshow(),

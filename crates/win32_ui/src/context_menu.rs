@@ -67,6 +67,7 @@ pub struct ContextMenuContext {
     pub slideshow_active: bool,
     pub bookmarked: bool,
     pub show_exif: bool,
+    pub show_checkerboard: bool,
     pub always_on_top: bool,
     pub sort_order: SortOrder,
 }
@@ -849,6 +850,14 @@ fn build_view_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
             ctx.has_image && is_double,
             false,
         ),
+        MenuRow::Separator,
+        action_row(
+            "透明棋盤格背景",
+            "",
+            MenuCommand::ToggleCheckerboard,
+            true,
+            ctx.show_checkerboard,
+        ),
     ]
 }
 
@@ -929,6 +938,7 @@ mod tests {
             slideshow_active: false,
             bookmarked: false,
             show_exif: false,
+            show_checkerboard: true,
             always_on_top: false,
             sort_order: SortOrder::NaturalName,
         }
