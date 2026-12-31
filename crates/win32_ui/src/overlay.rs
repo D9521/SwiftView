@@ -69,6 +69,7 @@ pub struct OverlayModel {
     pub has_image: bool,
     pub page_index: usize,
     pub total_pages: usize,
+    pub multipage_info: Option<(usize, usize)>,
     pub view_mode: ViewMode,
     pub hdr_active: bool,
     pub bookmarked: bool,
@@ -300,6 +301,10 @@ impl OverlayLayout {
             );
         }
 
+        self.draw_pill_badge(p, fmts, model);
+    }
+
+    fn draw_pill_badge(&self, p: &UiPainter<'_>, fmts: &UiTextFormats, model: &OverlayModel) {
         if let Some((hover_idx, hover_x)) = model.scrub_hover_page {
             let tip = format!("{} / {}", hover_idx + 1, model.total_pages.max(1));
             let tip_rect = RectF::new(
@@ -311,6 +316,17 @@ impl OverlayLayout {
             p.fill_rounded(tip_rect, 6.0, COLOR_HUD_BG);
             p.stroke_rounded(tip_rect, 6.0, 1.0, COLOR_PILL_BORDER);
             p.draw_text(&tip, tip_rect, &fmts.small_center, COLOR_TEXT_HOVER);
+            return;
+        }
+        if let Some((sub_idx, sub_total)) = model.multipage_info {
+            let label = format!("頁 {} / {}", sub_idx + 1, sub_total);
+            let badge_w = 82.0;
+            let badge_x = (self.pill_rect.x + (self.pill_rect.w - badge_w) * 0.5)
+                .clamp(8.0, (self.width_dip - badge_w - 8.0).max(8.0));
+            let badge_rect = RectF::new(badge_x, self.pill_rect.y - 30.0, badge_w, 24.0);
+            p.fill_rounded(badge_rect, 12.0, COLOR_HUD_BG);
+            p.stroke_rounded(badge_rect, 12.0, 1.0, COLOR_ACCENT);
+            p.draw_text(&label, badge_rect, &fmts.small_center, COLOR_TEXT_HOVER);
         }
     }
 
@@ -708,6 +724,7 @@ mod tests {
             has_image: true,
             page_index: 0,
             total_pages: 10,
+            multipage_info: None,
             view_mode: ViewMode::Single,
             hdr_active: false,
             bookmarked: false,

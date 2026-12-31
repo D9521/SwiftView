@@ -189,6 +189,19 @@ impl AppController {
         }
     }
 
+    fn active_frame_index(&self, page_idx: usize, img: &DecodedImage) -> usize {
+        if page_idx != self.current_index || img.frames.is_empty() {
+            return 0;
+        }
+        if img.is_animated() {
+            return self.anim_frame_idx % img.frames.len();
+        }
+        if img.is_multipage() {
+            return self.multipage_idx.min(img.frames.len().saturating_sub(1));
+        }
+        0
+    }
+
     fn draw_single_page(
         &mut self,
         page_idx: usize,
@@ -196,11 +209,7 @@ impl AppController {
         dest: ContentRect,
         params: DrawPageParams,
     ) {
-        let frame_idx = if page_idx == self.current_index && img.is_animated() {
-            self.anim_frame_idx % img.frames.len()
-        } else {
-            0
-        };
+        let frame_idx = self.active_frame_index(page_idx, img);
         let Some(frame) = img.frames.get(frame_idx) else {
             return;
         };
@@ -260,15 +269,36 @@ impl AppController {
                 (Some(&(lw, lh)), None) => Some((lw as f32, lh as f32)),
                 _ => None,
             },
-            None => self
-                .page_dims
-                .get(&spread.left)
-                .map(|&(w, h)| (w as f32, h as f32)),
+            None => self.active_page_dims(spread.left),
         };
         if let Some((w, h)) = dims {
             let now = self.now_ms();
             self.viewport.set_content(w, h, self.pending_align, now);
         }
+    }
+
+    fn active_page_dims(&mut self, page_idx: usize) -> Option<(f32, f32)> {
+        if page_idx == self.current_index
+            && let Some(img) = self.page_cache.get(self.source_id, page_idx)
+            && img.is_multipage()
+        {
+            let sub = self.multipage_idx.min(img.frames.len().saturating_sub(1));
+            if let Some(f) = img.frames.get(sub) {
+                return Some((f.width as f32, f.height as f32));
+            }
+        }
+        self.page_dims
+            .get(&page_idx)
+            .map(|&(w, h)| (w as f32, h as f32))
+    }
+
+    fn current_multipage_info(&mut self) -> Option<(usize, usize)> {
+        let img = self.page_cache.get(self.source_id, self.current_index)?;
+        if !img.is_multipage() {
+            return None;
+        }
+        let total = img.frames.len();
+        Some((self.multipage_idx.min(total.saturating_sub(1)), total))
     }
 
     pub(super) fn update_animation_timer(&mut self) {
@@ -338,7 +368,8 @@ impl AppController {
     fn build_overlay_model(&mut self, h_dip: f32) -> OverlayModel {
         let is_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         let total = self.source.as_ref().map_or(0, |s| s.len());
-        let title_text = self.build_title_text(total);
+        let multipage_info = self.current_multipage_info();
+        let title_text = self.build_title_text(total, multipage_info);
         let exif_lines = self.build_exif_lines();
 
         let top_visible = self.config.view.pin_top_bar
@@ -362,18 +393,7 @@ impl AppController {
             None
         };
 
-        let thumb_names = if self.show_thumbs
-            && let Some(src) = &self.source
-        {
-            let start = self.current_index.saturating_sub(12);
-            let end = (self.current_index + 16).min(src.len());
-            (start..end)
-                .filter_map(|i| src.entries().get(i).map(|e| (i, e.display_name.clone())))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
+        let thumb_names = self.build_thumb_names();
         let bookmarked = self
             .current_bookmark_key()
             .as_deref()
@@ -386,6 +406,7 @@ impl AppController {
             has_image: self.source.is_some(),
             page_index: self.current_index,
             total_pages: total,
+            multipage_info,
             view_mode: self.view_mode,
             hdr_active: self.hdr_active,
             bookmarked,
@@ -402,28 +423,44 @@ impl AppController {
         }
     }
 
-    fn build_title_text(&self, total: usize) -> String {
+    fn build_thumb_names(&self) -> Vec<(usize, String)> {
         let Some(src) = &self.source else {
-            return "SwiftView".to_owned();
+            return Vec::new();
         };
-        let Some(entry) = src.entries().get(self.current_index) else {
-            return "SwiftView".to_owned();
-        };
-        if !self.config.view.show_title_details {
-            return entry.display_name.clone();
+        if !self.show_thumbs {
+            return Vec::new();
         }
-        let dims = self
-            .page_dims
-            .get(&self.current_index)
-            .map_or_else(|| "...".to_owned(), |(w, h)| format!("{w}×{h}"));
+        let start = self.current_index.saturating_sub(12);
+        let end = (self.current_index + 16).min(src.len());
+        (start..end)
+            .filter_map(|i| src.entries().get(i).map(|e| (i, e.display_name.clone())))
+            .collect()
+    }
+
+    fn build_title_text(&mut self, total: usize, multipage_info: Option<(usize, usize)>) -> String {
+        let Some(entry_name) = self
+            .source
+            .as_ref()
+            .and_then(|s| s.entries().get(self.current_index))
+            .map(|e| e.display_name.clone())
+        else {
+            return "SwiftView".to_owned();
+        };
+        let sub_tag = multipage_info
+            .map(|(sub, sub_total)| format!(" [頁 {}/{}]", sub + 1, sub_total))
+            .unwrap_or_default();
+        if !self.config.view.show_title_details {
+            return format!("{entry_name}{sub_tag}");
+        }
+        let dims = self.active_page_dims(self.current_index).map_or_else(
+            || "...".to_owned(),
+            |(w, h)| format!("{}×{}", w as u32, h as u32),
+        );
         let pct = (self.viewport.zoom() * 100.0).round() as u32;
         format!(
-            "{} [{}/{}] ({}) - {}%",
-            entry.display_name,
+            "{entry_name}{sub_tag} [{}/{}] ({dims}) - {pct}%",
             self.current_index + 1,
             total,
-            dims,
-            pct
         )
     }
 
@@ -442,12 +479,24 @@ impl AppController {
             format!("大小：{:.1} KB", entry.byte_size as f64 / 1024.0),
         ];
         if let Some(img) = self.page_cache.get(self.source_id, self.current_index) {
+            let active_idx = self.active_frame_index(self.current_index, &img);
+            let (fw, fh) = img
+                .frames
+                .get(active_idx)
+                .map_or((img.width(), img.height()), |f| (f.width, f.height));
             lines.push(format!(
-                "解析度：{} × {} px  ({}%)",
-                img.width(),
-                img.height(),
+                "解析度：{fw} × {fh} px  ({}%)",
                 (self.viewport.zoom() * 100.0).round() as u32
             ));
+            if img.is_multipage() {
+                lines.push(format!(
+                    "多頁頁次：第 {} / {} 頁",
+                    active_idx + 1,
+                    img.frames.len()
+                ));
+            } else if img.is_animated() {
+                lines.push(format!("動畫影格：{} 幀", img.frames.len()));
+            }
             lines.push(format!(
                 "解碼器：{}  |  ICC：{}  |  輸出：{}",
                 img.decoder_name,

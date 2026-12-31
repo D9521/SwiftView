@@ -311,16 +311,12 @@ fn pan_by_arrow_key(app: &mut AppController, vk: u16) -> bool {
     true
 }
 
-fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16, shift: bool) -> bool {
+fn dispatch_page_step_key(app: &mut AppController, vk: u16, shift: bool) -> bool {
     if app.config.general.arrow_keys_pan_only && pan_by_arrow_key(app, vk) {
         return true;
     }
-    if shift && vk == VK_SPACE.0 {
-        app.nudge_single_page(1);
-        return true;
-    }
-    if shift && vk == VK_BACK.0 {
-        app.nudge_single_page(-1);
+    if shift && (vk == VK_SPACE.0 || vk == VK_BACK.0) {
+        app.nudge_single_page(if vk == VK_SPACE.0 { 1 } else { -1 });
         return true;
     }
     if vk == VK_RIGHT.0 || vk == VK_NEXT.0 || vk == VK_SPACE.0 {
@@ -329,6 +325,13 @@ fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16, shift: bool) -> bo
     }
     if vk == VK_LEFT.0 || vk == VK_PRIOR.0 || vk == VK_BACK.0 {
         app.navigate_delta(-1, AlignOnOpen::Bottom);
+        return true;
+    }
+    false
+}
+
+fn dispatch_nav_or_view_key(app: &mut AppController, vk: u16, shift: bool) -> bool {
+    if dispatch_page_step_key(app, vk, shift) {
         return true;
     }
     match vk {

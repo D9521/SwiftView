@@ -137,7 +137,12 @@ fn decode_webp_frames(
             icc_applied = true;
         }
 
-        let delay_ms = u32::try_from(timestamp.saturating_sub(prev_ts).max(0)).unwrap_or(0);
+        let raw_delay = u32::try_from(timestamp.saturating_sub(prev_ts).max(0)).unwrap_or(0);
+        let delay_ms = if info.frame_count > 1 && raw_delay == 0 {
+            100
+        } else {
+            raw_delay
+        };
         prev_ts = timestamp;
 
         let has_alpha = detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);

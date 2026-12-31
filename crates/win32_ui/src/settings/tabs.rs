@@ -15,8 +15,16 @@ use crate::widgets::RectF;
 const ASSOC_ROWS: [(&str, &str, bool); 14] = [
     ("通用影像格式", "解碼引擎", true),
     ("jpg / jpeg / jfif", "zune-jpeg SIMD + WIC 備援", false),
-    ("png", "純 Rust png + fdeflate", false),
-    ("bmp / gif / tif / ico", "Windows 原生 WIC", false),
+    (
+        "png / apng (含動畫)",
+        "純 Rust png + fdeflate + APNG 合成",
+        false,
+    ),
+    (
+        "bmp / gif / tif (含多頁) / ico",
+        "純 Rust GIF + Windows 原生 WIC",
+        false,
+    ),
     ("現代高壓縮格式", "解碼引擎", true),
     ("webp (含動畫)", "原生 C libwebp FFI", false),
     ("jxl (JPEG XL)", "jxl-oxide 純 Rust", false),

@@ -791,8 +791,7 @@ fn build_sort_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
 }
 
 fn build_view_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
-    let is_double = ctx.view_mode.is_double();
-    vec![
+    let mut rows = vec![
         action_row(
             "單頁檢視",
             "1",
@@ -821,6 +820,14 @@ fn build_view_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
             true,
             matches!(ctx.view_mode, ViewMode::Strip),
         ),
+    ];
+    rows.extend(build_view_extra_rows(ctx));
+    rows
+}
+
+fn build_view_extra_rows(ctx: ContextMenuContext) -> Vec<MenuRow> {
+    let is_double = ctx.view_mode.is_double();
+    vec![
         MenuRow::Separator,
         action_row(
             "首頁封面獨立",

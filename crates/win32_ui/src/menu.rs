@@ -671,7 +671,13 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
     if (4000..5000).contains(&id) {
         return Some(MenuSelection::OpenBookmark((id - 4000) as usize));
     }
-    let cmd = match id {
+    decode_view_zoom_cmd(id)
+        .or_else(|| decode_image_file_cmd(id))
+        .map(MenuSelection::Command)
+}
+
+fn decode_view_zoom_cmd(id: u32) -> Option<MenuCommand> {
+    Some(match id {
         1001 => MenuCommand::OpenFile,
         1002 => MenuCommand::OpenFolder,
         1003 => MenuCommand::OpenSettings,
@@ -690,6 +696,12 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
         1203 => MenuCommand::ZoomOriginal100,
         1204 => MenuCommand::ZoomToggleLock,
         1206 => MenuCommand::ZoomToggleStretchSmall,
+        _ => return None,
+    })
+}
+
+fn decode_image_file_cmd(id: u32) -> Option<MenuCommand> {
+    Some(match id {
         1301 => MenuCommand::RotateCw,
         1302 => MenuCommand::RotateCcw,
         1306 => MenuCommand::Rotate180,
@@ -719,6 +731,5 @@ fn decode_menu_selection(id: u32) -> Option<MenuSelection> {
         1703 => MenuCommand::SortModifiedDesc,
         1704 => MenuCommand::SortSizeDesc,
         _ => return None,
-    };
-    Some(MenuSelection::Command(cmd))
+    })
 }

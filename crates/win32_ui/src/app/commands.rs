@@ -339,32 +339,36 @@ impl AppController {
                 self.viewport.set_zoom_mode(ZoomMode::Original100, now);
                 self.invalidate();
             }
-            MenuCommand::ZoomToggleLock => {
-                let locked = !self.viewport.is_zoom_locked();
-                self.viewport.set_zoom_locked(locked);
-                self.show_toast(if locked {
-                    "已鎖定縮放"
-                } else {
-                    "已解除縮放鎖定"
-                });
-            }
-            MenuCommand::ZoomToggleStretchSmall => {
-                let stretch = !self.config.view.stretch_small_images;
-                self.config.view.stretch_small_images = stretch;
-                self.viewport.set_stretch_small_images(stretch, now);
-                self.mark_config_dirty();
-                self.show_toast(if stretch {
-                    "拉伸小圖：已開啟"
-                } else {
-                    "拉伸小圖：已關閉（小圖維持 100%）"
-                });
-            }
+            MenuCommand::ZoomToggleLock => self.toggle_zoom_lock(),
+            MenuCommand::ZoomToggleStretchSmall => self.toggle_stretch_small_images(now),
             MenuCommand::SortNatural => self.apply_sort_order(SortOrder::NaturalName),
             MenuCommand::SortNameDesc => self.apply_sort_order(SortOrder::NameDesc),
             MenuCommand::SortModifiedDesc => self.apply_sort_order(SortOrder::ModifiedDesc),
             MenuCommand::SortSizeDesc => self.apply_sort_order(SortOrder::SizeDesc),
             _ => {}
         }
+    }
+
+    fn toggle_zoom_lock(&mut self) {
+        let locked = !self.viewport.is_zoom_locked();
+        self.viewport.set_zoom_locked(locked);
+        self.show_toast(if locked {
+            "已鎖定縮放"
+        } else {
+            "已解除縮放鎖定"
+        });
+    }
+
+    fn toggle_stretch_small_images(&mut self, now: u64) {
+        let stretch = !self.config.view.stretch_small_images;
+        self.config.view.stretch_small_images = stretch;
+        self.viewport.set_stretch_small_images(stretch, now);
+        self.mark_config_dirty();
+        self.show_toast(if stretch {
+            "拉伸小圖：已開啟"
+        } else {
+            "拉伸小圖：已關閉（小圖維持 100%）"
+        });
     }
 
     fn handle_transform_toggle_cmd(&mut self, cmd: MenuCommand) {
@@ -513,7 +517,12 @@ impl AppController {
         let Some(img) = self.page_cache.get(self.source_id, self.current_index) else {
             return;
         };
-        let Some(frame) = img.primary_frame() else {
+        let frame_idx = if img.is_multipage() {
+            self.multipage_idx.min(img.frames.len().saturating_sub(1))
+        } else {
+            0
+        };
+        let Some(frame) = img.frames.get(frame_idx) else {
             return;
         };
         if copy_image_to_clipboard(self.hwnd, frame) {

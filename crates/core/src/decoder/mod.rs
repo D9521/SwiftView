@@ -1,3 +1,4 @@
+pub mod apng;
 pub mod pixel;
 pub mod rust_decoders;
 pub mod webp_ffi;
@@ -102,8 +103,10 @@ impl ImageDecoder for HybridDecoder {
         let format = Self::detect_format(bytes, ext_hint);
 
         // HDR 16-bit float path prefers WIC directly when requested on non-animated inputs.
+        let skip_wic_hdr = matches!(format, ImageFormat::Gif | ImageFormat::Webp)
+            || (format == ImageFormat::Png && apng::has_apng_actl(bytes));
         if options.request_hdr
-            && !matches!(format, ImageFormat::Gif | ImageFormat::Webp)
+            && !skip_wic_hdr
             && let Ok(img) = decode_via_wic(bytes, true, exif.clone(), wic)
         {
             return Ok(img);

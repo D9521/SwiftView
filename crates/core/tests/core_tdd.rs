@@ -646,10 +646,9 @@ fn adjacent_source_natural_sort_skips_empty_and_hidden() {
 }
 
 #[test]
-fn double_page_swap_cover_toggle_offset_and_loop_navigation() {
+fn double_page_swap_cover_toggle_and_single_offset() {
     let portrait = |_idx: usize| Some((1000u32, 1400u32));
 
-    // Swap RTL <-> LTR preserves cover_alone and reverses left/right slots.
     let rtl = ViewMode::DoubleRtl { cover_alone: true };
     let ltr = rtl.swap_double_sides();
     assert_eq!(ltr, ViewMode::DoubleLtr { cover_alone: true });
@@ -660,21 +659,24 @@ fn double_page_swap_cover_toggle_offset_and_loop_navigation() {
     assert_eq!((rtl_s.left, rtl_s.right), (2, Some(1)));
     assert_eq!((ltr_s.left, ltr_s.right), (1, Some(2)));
 
-    // Toggle cover_alone re-aligns anchor cleanly between (0)(1,2)(3,4) and (0,1)(2,3)(4,5).
     let no_cover = rtl.toggle_cover_alone();
     assert_eq!(no_cover, ViewMode::DoubleRtl { cover_alone: false });
     assert_eq!(align_anchor_for_cover_toggle(no_cover, 1, 6), 0);
     assert_eq!(align_anchor_for_cover_toggle(rtl, 2, 6), 1);
     assert_eq!(align_anchor_for_cover_toggle(no_cover, 0, 6), 0);
 
-    // Manual +/-1 single-page offset shifts anchor cleanly for shifted spreads.
     assert_eq!(step_single_page(1, 1, 6, false), 2);
     assert_eq!(step_single_page(2, -1, 6, false), 1);
     assert_eq!(step_single_page(5, 1, 6, false), 5);
     assert_eq!(step_single_page(5, 1, 6, true), 0);
     assert_eq!(step_single_page(0, -1, 6, true), 5);
+}
 
-    // Loop traversal forward and backward across portrait + wide pages without deadlock.
+#[test]
+fn double_page_loop_traversal_with_wide_spreads() {
+    let portrait = |_idx: usize| Some((1000u32, 1400u32));
+    let rtl = ViewMode::DoubleRtl { cover_alone: true };
+    let no_cover = ViewMode::DoubleRtl { cover_alone: false };
     let dims_with_wide = |idx: usize| -> Option<(u32, u32)> {
         if idx == 3 {
             Some((2400, 1600))
@@ -682,6 +684,7 @@ fn double_page_swap_cover_toggle_offset_and_loop_navigation() {
             Some((1000, 1400))
         }
     };
+
     let mut cur = 0usize;
     let mut visited_fwd = vec![cur];
     for _ in 0..8 {
@@ -692,10 +695,7 @@ fn double_page_swap_cover_toggle_offset_and_loop_navigation() {
         }
     }
     assert_eq!(visited_fwd, vec![0, 1, 3, 4, 0]);
-
-    // Backward loop from 0 lands on last valid spread anchor and walks back cleanly.
-    let back_from_0 = step_page(no_cover, 0, -1, 6, true, portrait);
-    assert_eq!(back_from_0, 4);
+    assert_eq!(step_page(no_cover, 0, -1, 6, true, portrait), 4);
     assert_eq!(step_page(no_cover, 4, 1, 6, true, portrait), 0);
     assert_eq!(step_page(rtl, 0, -1, 4, true, portrait), 3);
     assert_eq!(step_page(rtl, 0, -1, 5, true, portrait), 3);
@@ -774,4 +774,181 @@ fn alpha_detection_distinguishes_opaque_and_transparent_images() {
     let semi_f16 = [0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x38];
     assert!(!detect_has_alpha(PixelFormat::Rgba16F, &opaque_f16));
     assert!(detect_has_alpha(PixelFormat::Rgba16F, &semi_f16));
+}
+
+fn make_test_apng_bytes(sep_def_img: bool) -> Result<Vec<u8>, png::EncodingError> {
+    let mut buf = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut buf, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_animated(3, 0)?;
+        if sep_def_img {
+            encoder.set_sep_def_img(true)?;
+        }
+        let mut writer = encoder.write_header()?;
+
+        if sep_def_img {
+            // Static fallback image (black) — not part of animation frames.
+            let fallback: Vec<u8> = [0u8, 0, 0, 255].repeat(16);
+            writer.write_image_data(&fallback)?;
+        }
+
+        // Frame 0: full 4x4 opaque red, 50ms, DisposeOp::None.
+        writer.set_frame_delay(5, 100)?;
+        writer.set_dispose_op(png::DisposeOp::None)?;
+        writer.set_blend_op(png::BlendOp::Source)?;
+        let frame0: Vec<u8> = [255u8, 0, 0, 255].repeat(16);
+        writer.write_image_data(&frame0)?;
+
+        // Frame 1: 2x2 opaque green subframe at (2, 2), 0-delay -> clamped to 100ms, DisposeOp::Previous.
+        writer.set_frame_dimension(2, 2)?;
+        writer.set_frame_position(2, 2)?;
+        writer.set_frame_delay(0, 100)?;
+        writer.set_dispose_op(png::DisposeOp::Previous)?;
+        writer.set_blend_op(png::BlendOp::Over)?;
+        let frame1: Vec<u8> = [0u8, 255, 0, 255].repeat(4);
+        writer.write_image_data(&frame1)?;
+
+        // Frame 2: 2x2 50%-alpha blue subframe at (0, 0), 200ms, BlendOp::Over over restored red canvas.
+        writer.set_frame_position(0, 0)?;
+        writer.set_frame_dimension(2, 2)?;
+        writer.set_frame_delay(1, 5)?;
+        writer.set_dispose_op(png::DisposeOp::Background)?;
+        writer.set_blend_op(png::BlendOp::Over)?;
+        let frame2: Vec<u8> = [0u8, 0, 255, 128].repeat(4);
+        writer.write_image_data(&frame2)?;
+    }
+    Ok(buf)
+}
+
+fn assert_apng_composite_frames(img: &DecodedImage) {
+    assert_eq!(img.decoder_name, "apng (Rust)");
+    assert!(img.is_animated());
+    assert_eq!(img.frames.len(), 3);
+    assert_eq!(img.frames[0].delay_ms, 50);
+    assert_eq!(img.frames[1].delay_ms, 100);
+    assert_eq!(img.frames[2].delay_ms, 200);
+
+    let px = |frame_idx: usize, x: usize, y: usize| -> [u8; 4] {
+        let off = (y * 4 + x) * 4;
+        let s = &img.frames[frame_idx].pixels[off..off + 4];
+        [s[0], s[1], s[2], s[3]]
+    };
+
+    assert_eq!(px(0, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(px(0, 2, 2), [0, 0, 255, 255]);
+    assert_eq!(px(1, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(px(1, 2, 2), [0, 255, 0, 255]);
+    assert_eq!(px(2, 2, 2), [0, 0, 255, 255]);
+
+    let blended = px(2, 0, 0);
+    assert!((111..145).contains(&blended[0]), "blue ~128: {blended:?}");
+    assert!((111..145).contains(&blended[2]), "red ~127: {blended:?}");
+    assert_eq!(blended[3], 255);
+}
+
+#[test]
+fn apng_decodes_and_composites_subframes_dispose_blend_and_delays() {
+    let decoder = HybridDecoder;
+    let wic = WicContext::new_mta().unwrap();
+    let opts = DecodeOptions::default();
+
+    for sep_def in [false, true] {
+        let apng = make_test_apng_bytes(sep_def).unwrap();
+        assert!(swiftview_core::decoder::apng::has_apng_actl(&apng));
+        let img = decoder
+            .decode(&apng, Some("png"), opts, Some(&wic))
+            .unwrap();
+        assert_apng_composite_frames(&img);
+    }
+}
+
+fn make_multipage_tiff_bytes(pages: &[(u32, u32, [u8; 3])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // Little-endian TIFF header: "II", magic 42, placeholder for first IFD offset.
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut prev_next_ifd_patch = 4usize;
+
+    for &(w, h, rgb) in pages {
+        if out.len() % 2 == 1 {
+            out.push(0);
+        }
+        let pixel_offset = out.len() as u32;
+        let pixel_bytes = (w * h * 3) as usize;
+        for _ in 0..(w * h) {
+            out.extend_from_slice(&rgb);
+        }
+
+        if out.len() % 2 == 1 {
+            out.push(0);
+        }
+        let bps_offset = out.len() as u32;
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+
+        if out.len() % 2 == 1 {
+            out.push(0);
+        }
+        let ifd_offset = out.len() as u32;
+        out[prev_next_ifd_patch..prev_next_ifd_patch + 4]
+            .copy_from_slice(&ifd_offset.to_le_bytes());
+
+        let write_entry = |buf: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        };
+
+        out.extend_from_slice(&9u16.to_le_bytes());
+        write_entry(&mut out, 256, 3, 1, w); // ImageWidth
+        write_entry(&mut out, 257, 3, 1, h); // ImageLength
+        write_entry(&mut out, 258, 3, 3, bps_offset); // BitsPerSample
+        write_entry(&mut out, 259, 3, 1, 1); // Compression = None
+        write_entry(&mut out, 262, 3, 1, 2); // Photometric = RGB
+        write_entry(&mut out, 273, 4, 1, pixel_offset); // StripOffsets
+        write_entry(&mut out, 277, 3, 1, 3); // SamplesPerPixel
+        write_entry(&mut out, 278, 3, 1, h); // RowsPerStrip
+        write_entry(&mut out, 279, 4, 1, pixel_bytes as u32); // StripByteCounts
+
+        prev_next_ifd_patch = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    out
+}
+
+#[test]
+fn multipage_tiff_decodes_all_pages_without_animation_autoplay() {
+    let decoder = HybridDecoder;
+    let wic = WicContext::new_mta().unwrap();
+    let opts = DecodeOptions::default();
+
+    let tiff_bytes = make_multipage_tiff_bytes(&[
+        (4, 4, [240, 10, 20]),
+        (6, 4, [10, 220, 30]),
+        (8, 6, [15, 25, 250]),
+    ]);
+
+    let img = decoder
+        .decode(&tiff_bytes, Some("tif"), opts, Some(&wic))
+        .unwrap();
+    assert_eq!(img.frames.len(), 3);
+    assert!(img.is_multipage());
+    assert!(!img.is_animated());
+    assert!(img.frames.iter().all(|f| f.delay_ms == 0));
+
+    assert_eq!((img.frames[0].width, img.frames[0].height), (4, 4));
+    assert_eq!((img.frames[1].width, img.frames[1].height), (6, 4));
+    assert_eq!((img.frames[2].width, img.frames[2].height), (8, 6));
+
+    // BGRA8 pixel colors match each page's RGB input.
+    assert_eq!(&img.frames[0].pixels[0..4], &[20, 10, 240, 255]);
+    assert_eq!(&img.frames[1].pixels[0..4], &[30, 220, 10, 255]);
+    assert_eq!(&img.frames[2].pixels[0..4], &[250, 25, 15, 255]);
 }

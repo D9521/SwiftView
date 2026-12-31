@@ -35,7 +35,12 @@ pub fn decode_png(
 
     let width = info.width;
     let height = info.height;
+    let anim_frames = info.animation_control().map_or(0, |ac| ac.num_frames);
     let _pixels = validate_dimensions(width, height)?;
+
+    if anim_frames > 1 {
+        return super::apng::decode_apng(reader, anim_frames, icc_profile.as_deref(), exif);
+    }
 
     let buf_size = reader
         .output_buffer_size()
@@ -46,29 +51,8 @@ pub fn decode_png(
         .map_err(|e| DecodeError::InvalidData(format!("PNG frame: {e}")))?;
     raw.truncate(out_info.buffer_size());
 
-    let mut has_icc = false;
-    let (pixels, may_have_alpha) = match out_info.color_type {
-        ColorType::Rgba => {
-            if let Some(icc) = &icc_profile {
-                has_icc = apply_icc_rgba8(&mut raw, icc);
-            }
-            (rgba8_to_bgra8_premul(&raw), true)
-        }
-        ColorType::Rgb => {
-            if let Some(icc) = &icc_profile {
-                has_icc = apply_icc_rgb8(&mut raw, icc);
-            }
-            (rgb8_to_bgra8_premul(&raw), false)
-        }
-        ColorType::Grayscale => (gray8_to_bgra8_premul(&raw), false),
-        ColorType::GrayscaleAlpha => (gray_alpha8_to_bgra8_premul(&raw), true),
-        ColorType::Indexed => {
-            return Err(DecodeError::InvalidData(
-                "unexpected unexpanded indexed PNG".to_owned(),
-            ));
-        }
-    };
-    let has_alpha = may_have_alpha && detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
+    let (pixels, has_icc, has_alpha) =
+        convert_png_pixels(&mut raw, out_info.color_type, icc_profile.as_deref())?;
 
     let mut frame = DecodedFrame {
         width: out_info.width,
@@ -86,6 +70,37 @@ pub fn decode_png(
         exif,
         has_icc,
     })
+}
+
+fn convert_png_pixels(
+    raw: &mut [u8],
+    color_type: ColorType,
+    icc_profile: Option<&[u8]>,
+) -> Result<(Vec<u8>, bool, bool), DecodeError> {
+    let mut has_icc = false;
+    let (pixels, may_have_alpha) = match color_type {
+        ColorType::Rgba => {
+            if let Some(icc) = icc_profile {
+                has_icc = apply_icc_rgba8(raw, icc);
+            }
+            (rgba8_to_bgra8_premul(raw), true)
+        }
+        ColorType::Rgb => {
+            if let Some(icc) = icc_profile {
+                has_icc = apply_icc_rgb8(raw, icc);
+            }
+            (rgb8_to_bgra8_premul(raw), false)
+        }
+        ColorType::Grayscale => (gray8_to_bgra8_premul(raw), false),
+        ColorType::GrayscaleAlpha => (gray_alpha8_to_bgra8_premul(raw), true),
+        ColorType::Indexed => {
+            return Err(DecodeError::InvalidData(
+                "unexpected unexpanded indexed PNG".to_owned(),
+            ));
+        }
+    };
+    let has_alpha = may_have_alpha && detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
+    Ok((pixels, has_icc, has_alpha))
 }
 
 pub fn decode_jpeg(
@@ -272,6 +287,22 @@ pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, Decod
         })?;
 
     let mut canvas = vec![0u8; canvas_bytes];
+    let frames = decode_gif_frames(&mut decoder, &mut canvas, canvas_w, canvas_h)?;
+
+    Ok(DecodedImage {
+        frames,
+        decoder_name: "gif (Rust)",
+        exif,
+        has_icc: false,
+    })
+}
+
+fn decode_gif_frames(
+    decoder: &mut gif::Decoder<Cursor<&[u8]>>,
+    canvas: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Result<Vec<DecodedFrame>, DecodeError> {
     let mut frames = Vec::new();
     let mut total_bytes = 0usize;
 
@@ -283,16 +314,11 @@ pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, Decod
             break;
         };
 
-        let saved_prev = if frame.dispose == DisposalMethod::Previous {
-            Some(canvas.clone())
-        } else {
-            None
-        };
-
-        blend_gif_frame(&mut canvas, canvas_w as usize, canvas_h as usize, frame);
+        let saved_prev = (frame.dispose == DisposalMethod::Previous).then(|| canvas.to_vec());
+        blend_gif_frame(canvas, canvas_w as usize, canvas_h as usize, frame);
 
         let delay_ms = u32::from(frame.delay).saturating_mul(10);
-        let pixels = rgba8_to_bgra8_premul(&canvas);
+        let pixels = rgba8_to_bgra8_premul(canvas);
         let has_alpha = detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
         let decoded = DecodedFrame {
             width: canvas_w,
@@ -306,7 +332,7 @@ pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, Decod
         frames.push(decoded);
 
         apply_gif_disposal(
-            &mut canvas,
+            canvas,
             canvas_w as usize,
             canvas_h as usize,
             frame,
@@ -321,13 +347,7 @@ pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, Decod
     if frames.is_empty() {
         return Err(DecodeError::InvalidData("GIF had zero frames".to_owned()));
     }
-
-    Ok(DecodedImage {
-        frames,
-        decoder_name: "gif (Rust)",
-        exif,
-        has_icc: false,
-    })
+    Ok(frames)
 }
 
 fn blend_gif_frame(canvas: &mut [u8], canvas_w: usize, canvas_h: usize, frame: &gif::Frame<'_>) {

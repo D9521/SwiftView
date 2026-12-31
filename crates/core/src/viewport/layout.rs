@@ -247,9 +247,9 @@ where
     }
     let prev = last - 1;
     let matches_grid_pair = if cover_alone {
-        prev > 0 && prev % 2 == 1
+        prev > 0 && !prev.is_multiple_of(2)
     } else {
-        prev % 2 == 0
+        prev.is_multiple_of(2)
     };
     let can_pair =
         matches_grid_pair && !is_wide_spread(dim_lookup(prev)) && !is_wide_spread(dim_lookup(last));

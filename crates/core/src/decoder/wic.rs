@@ -5,9 +5,9 @@
 
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat64bppPRGBAHalf,
-    IWICBitmapFrameDecode, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
-    WICDecodeMetadataCacheOnDemand,
+    CLSID_WICImagingFactory, GUID_ContainerFormatIco, GUID_WICPixelFormat32bppPBGRA,
+    GUID_WICPixelFormat64bppPRGBAHalf, IWICBitmapFrameDecode, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -15,8 +15,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use super::pixel::{
-    DecodeError, DecodedFrame, DecodedImage, ExifSummary, PixelFormat, apply_exif_orientation,
-    detect_has_alpha, validate_dimensions,
+    DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
+    MAX_MULTIPAGE_FRAMES, PixelFormat, apply_exif_orientation, detect_has_alpha,
+    validate_dimensions,
 };
 
 /// RAII guard for MTA COM apartment. Placed AFTER COM interface fields in `WicContext` so
@@ -96,16 +97,52 @@ impl WicContext {
         }
         .map_err(|e| DecodeError::WicFailed(format!("CreateDecoderFromStream: {e}")))?;
 
-        // SAFETY: Frame 0 exists for any valid decoded image container.
-        let frame = unsafe { decoder.GetFrame(0) }
-            .map_err(|e| DecodeError::WicFailed(format!("GetFrame(0): {e}")))?;
+        // SAFETY: Querying container format and frame count on valid WIC decoder.
+        let is_ico = unsafe { decoder.GetContainerFormat() }
+            .is_ok_and(|guid| guid == GUID_ContainerFormatIco);
+        let raw_count = unsafe { decoder.GetFrameCount() }.unwrap_or(1).max(1);
+        let max_frames = if is_ico {
+            1
+        } else {
+            usize::try_from(raw_count)
+                .unwrap_or(MAX_MULTIPAGE_FRAMES)
+                .min(MAX_MULTIPAGE_FRAMES)
+        };
 
-        let mut decoded_frame = convert_wic_frame(&self.factory, &frame, request_hdr)?;
-        apply_exif_orientation(&mut decoded_frame, exif.orientation);
+        let mut frames = Vec::with_capacity(max_frames.min(16));
+        let mut total_bytes = 0usize;
+
+        for idx in 0..max_frames {
+            // SAFETY: `idx < raw_count` for this valid WIC bitmap decoder.
+            let frame = match unsafe { decoder.GetFrame(idx as u32) } {
+                Ok(f) => f,
+                Err(_) if !frames.is_empty() => break,
+                Err(e) => return Err(DecodeError::WicFailed(format!("GetFrame({idx}): {e}"))),
+            };
+            let mut decoded_frame = match convert_wic_frame(&self.factory, &frame, request_hdr) {
+                Ok(f) => f,
+                Err(_) if !frames.is_empty() => break,
+                Err(e) => return Err(e),
+            };
+            if idx == 0 {
+                apply_exif_orientation(&mut decoded_frame, exif.orientation);
+            }
+            total_bytes = total_bytes.saturating_add(decoded_frame.byte_size());
+            frames.push(decoded_frame);
+            if total_bytes >= MAX_ANIMATION_BYTES {
+                break;
+            }
+        }
+
+        let decoder_name = if frames.len() > 1 {
+            "WIC (Multi-page)"
+        } else {
+            "WIC"
+        };
 
         Ok(DecodedImage {
-            frames: vec![decoded_frame],
-            decoder_name: "WIC",
+            frames,
+            decoder_name,
             exif,
             has_icc: false,
         })

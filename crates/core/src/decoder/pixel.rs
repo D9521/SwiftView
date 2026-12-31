@@ -9,7 +9,9 @@ use thiserror::Error;
 pub const MAX_DECODE_PIXELS: u64 = 128_000_000;
 /// Cap animation frame count to prevent runaway memory usage on adversarial files.
 pub const MAX_ANIMATION_FRAMES: usize = 300;
-/// Cap total decoded bytes for a single animated image (128 MiB).
+/// Cap static multi-page image count (e.g., multi-page TIFF) to prevent memory exhaustion.
+pub const MAX_MULTIPAGE_FRAMES: usize = 300;
+/// Cap total decoded bytes for a single animated or multi-page image (128 MiB).
 pub const MAX_ANIMATION_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -131,9 +133,17 @@ impl DecodedImage {
         self.primary_frame().map_or(0, |f| f.height)
     }
 
+    /// Returns `true` only for auto-playing animated images (GIF / Animated WebP / APNG).
     #[must_use]
     pub fn is_animated(&self) -> bool {
-        self.frames.len() > 1
+        self.frames.len() > 1 && self.frames.iter().any(|f| f.delay_ms > 0)
+    }
+
+    /// Returns `true` for static multi-page containers (e.g., multi-page TIFF) that should be
+    /// stepped manually rather than auto-played on a timer.
+    #[must_use]
+    pub fn is_multipage(&self) -> bool {
+        self.frames.len() > 1 && !self.is_animated()
     }
 
     #[must_use]

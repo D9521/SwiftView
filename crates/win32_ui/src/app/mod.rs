@@ -63,6 +63,8 @@ pub struct AppController {
     pub pending_align: AlignOnOpen,
 
     pub anim_frame_idx: usize,
+    pub multipage_idx: usize,
+    pub enter_multipage_at_end: bool,
     pub show_thumbs: bool,
     pub show_exif: bool,
     pub slideshow_active: bool,
@@ -99,9 +101,7 @@ impl AppController {
         let gpu_budget = config.cache_budget_bytes().min(512 * 1024 * 1024);
         let last_saved_toml = config.serialize_pretty().unwrap_or_default();
         let strip_gap = config.view.strip_gap_px as f32;
-        let mut viewport = ViewportController::new(target.width_px as f32, target.height_px as f32);
-        viewport.set_stretch_small_images(config.view.stretch_small_images, 0);
-        apply_default_zoom_preset(&mut viewport, &config, 0);
+        let viewport = build_initial_viewport(&target, &config);
         let view_mode = default_view_mode_from_cfg(&config);
 
         if config.general.always_on_top {
@@ -127,14 +127,13 @@ impl AppController {
             page_dims: HashMap::new(),
             pending_align: AlignOnOpen::Top,
             anim_frame_idx: 0,
+            multipage_idx: 0,
+            enter_multipage_at_end: false,
             show_thumbs: false,
             show_exif: false,
             slideshow_active: false,
             is_fullscreen: false,
-            saved_placement: WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..WINDOWPLACEMENT::default()
-            },
+            saved_placement: default_window_placement(),
             saved_style: WS_OVERLAPPEDWINDOW.0,
             hdr_active,
             cursor_dip: (-100.0, -100.0),
@@ -317,6 +316,8 @@ impl AppController {
         self.strip_scroll_y = 0.0;
         self.pending_align = AlignOnOpen::Top;
         self.anim_frame_idx = 0;
+        self.multipage_idx = 0;
+        self.enter_multipage_at_end = false;
 
         if !self.config.general.skip_save_recent
             && let Some(p) = recent
@@ -371,6 +372,9 @@ impl AppController {
                     self.strip_scroll_y = (self.strip_scroll_y + delta).max(0.0);
                     self.page_cache
                         .insert(res.source_id, res.index, img, &pinned);
+                    if res.index == self.current_index && self.enter_multipage_at_end {
+                        self.align_entered_multipage_end();
+                    }
                     if self.is_index_visible(res.index) {
                         self.sync_viewport_for_current();
                         self.update_animation_timer();
@@ -400,6 +404,8 @@ impl AppController {
         self.current_index = clamped;
         self.pending_align = align;
         self.anim_frame_idx = 0;
+        self.multipage_idx = 0;
+        self.enter_multipage_at_end = false;
 
         if self.view_mode == ViewMode::Strip
             && let Some((top, _)) = self.strip_layout.page_rect_y(clamped)
@@ -413,19 +419,88 @@ impl AppController {
     }
 
     pub fn navigate_delta(&mut self, delta: i32, align: AlignOnOpen) {
+        if self.source.is_none() || delta == 0 {
+            return;
+        }
+        if self.try_step_multipage(delta, align) {
+            return;
+        }
         let Some(src) = &self.source else {
             return;
         };
+        let total = src.len();
         let next = step_page(
             self.view_mode,
             self.current_index,
             delta,
-            src.len(),
+            total,
             self.config.files.loop_navigation,
             |i| self.page_dims.get(&i).copied(),
         );
         if next != self.current_index {
             self.navigate_to(next, align);
+            if delta < 0 {
+                self.enter_multipage_at_end = true;
+                self.align_entered_multipage_end();
+            }
+            return;
+        }
+        if total == 1 && self.config.files.loop_navigation {
+            self.wrap_single_multipage(delta, align);
+        }
+    }
+
+    fn try_step_multipage(&mut self, delta: i32, align: AlignOnOpen) -> bool {
+        let Some(img) = self.page_cache.get(self.source_id, self.current_index) else {
+            return false;
+        };
+        if !img.is_multipage() {
+            return false;
+        }
+        let count = img.frames.len();
+        let next_sub = if delta > 0 && self.multipage_idx + 1 < count {
+            Some(self.multipage_idx + 1)
+        } else if delta < 0 && self.multipage_idx > 0 {
+            Some(self.multipage_idx - 1)
+        } else {
+            None
+        };
+        let Some(sub) = next_sub else {
+            return false;
+        };
+        self.multipage_idx = sub;
+        self.pending_align = align;
+        self.sync_viewport_for_current();
+        self.invalidate();
+        true
+    }
+
+    fn wrap_single_multipage(&mut self, delta: i32, align: AlignOnOpen) {
+        let Some(img) = self.page_cache.get(self.source_id, self.current_index) else {
+            return;
+        };
+        if !img.is_multipage() {
+            return;
+        }
+        self.multipage_idx = if delta > 0 {
+            0
+        } else {
+            img.frames.len().saturating_sub(1)
+        };
+        self.pending_align = align;
+        self.sync_viewport_for_current();
+        self.invalidate();
+    }
+
+    fn align_entered_multipage_end(&mut self) {
+        let Some(img) = self.page_cache.get(self.source_id, self.current_index) else {
+            return;
+        };
+        self.enter_multipage_at_end = false;
+        if img.is_multipage() {
+            self.multipage_idx = img.frames.len().saturating_sub(1);
+            self.sync_viewport_for_current();
+            self.invalidate();
         }
     }
 
@@ -457,6 +532,20 @@ fn make_decode_wake_cb(hwnd: HWND) -> Arc<dyn Fn() + Send + Sync> {
         let h = HWND(hwnd_raw as *mut core::ffi::c_void);
         let _ok = unsafe { PostMessageW(Some(h), WM_APP_DECODE_READY, WPARAM(0), LPARAM(0)) };
     })
+}
+
+fn build_initial_viewport(target: &WindowSwapTarget, cfg: &AppConfig) -> ViewportController {
+    let mut vp = ViewportController::new(target.width_px as f32, target.height_px as f32);
+    vp.set_stretch_small_images(cfg.view.stretch_small_images, 0);
+    apply_default_zoom_preset(&mut vp, cfg, 0);
+    vp
+}
+
+fn default_window_placement() -> WINDOWPLACEMENT {
+    WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..WINDOWPLACEMENT::default()
+    }
 }
 
 fn apply_default_zoom_preset(vp: &mut ViewportController, cfg: &AppConfig, now_ms: u64) {
