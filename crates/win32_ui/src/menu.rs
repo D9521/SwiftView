@@ -71,10 +71,18 @@ pub enum MenuCommand {
     RevealInExplorer = 1401,
     CopyPath = 1402,
     CopyImage = 1404,
+    CopyDisplayedView = 1416,
+    SaveDisplayAs = 1417,
     PasteImage = 1405,
     OpenExternal = 1406,
     SetAsWallpaper = 1407,
+    SetWallpaperCurrent = 1418,
+    SetWallpaperAll = 1419,
     QuickCopyFirst = 1408,
+    PhotoSlot1 = 1420,
+    PhotoSlot2 = 1421,
+    PhotoSlot3 = 1422,
+    PhotoSlot4 = 1423,
     PrevSiblingSource = 1409,
     NextSiblingSource = 1410,
     JumpPrev10 = 1411,
@@ -585,20 +593,27 @@ pub fn show_image_menu(
 
 pub fn show_copy_to_menu(hwnd: HWND, cfg: &AppConfig) -> Option<MenuSelection> {
     let mut items = Vec::new();
-    for (i, dir) in cfg.files.copy_to_folders.iter().enumerate() {
+    for (i, slot) in cfg.files.photo_folder_slots.iter().enumerate() {
+        let mode = match slot.action {
+            swiftview_core::config::PhotoFolderAction::Copy => "複製",
+            swiftview_core::config::PhotoFolderAction::Move => "移動",
+        };
+        let target = if slot.path.trim().is_empty() {
+            "（未設定）"
+        } else {
+            slot.path.as_str()
+        };
         items.push((
             MenuCommand::CopyToBase as u32 + i as u32,
-            format!("複製至：{dir}"),
+            format!("槽位 {} [{mode}]：{target}", i + 1),
             false,
             false,
         ));
     }
-    if !items.is_empty() {
-        items.push(sep_item());
-    }
+    items.push(sep_item());
     items.push(menu_item(
-        MenuCommand::AddCopyFolder,
-        "新增快捷目標資料夾...",
+        MenuCommand::OpenSettings,
+        "管理 4 組相片資料夾 (F5)...",
         false,
     ));
     run_popup_menu(hwnd, &items)
@@ -722,12 +737,25 @@ fn decode_image_file_cmd(id: u32) -> Option<MenuCommand> {
         1401 => MenuCommand::RevealInExplorer,
         1402 => MenuCommand::CopyPath,
         1404 => MenuCommand::CopyImage,
+        1416 => MenuCommand::CopyDisplayedView,
+        1417 => MenuCommand::SaveDisplayAs,
         1405 => MenuCommand::PasteImage,
         1406 => MenuCommand::OpenExternal,
         1407 => MenuCommand::SetAsWallpaper,
+        1418 => MenuCommand::SetWallpaperCurrent,
+        1419 => MenuCommand::SetWallpaperAll,
         1408 => MenuCommand::QuickCopyFirst,
+        1420 => MenuCommand::PhotoSlot1,
+        1421 => MenuCommand::PhotoSlot2,
+        1422 => MenuCommand::PhotoSlot3,
+        1423 => MenuCommand::PhotoSlot4,
         1409 => MenuCommand::PrevSiblingSource,
         1410 => MenuCommand::NextSiblingSource,
+        1411 => MenuCommand::JumpPrev10,
+        1412 => MenuCommand::JumpNext10,
+        1413 => MenuCommand::JumpPrev100,
+        1414 => MenuCommand::JumpNext100,
+        1415 => MenuCommand::JumpRandom,
         1403 => MenuCommand::MoveToRecycleBin,
         1501 => MenuCommand::ToggleSlideshow,
         1600 => MenuCommand::AddCopyFolder,

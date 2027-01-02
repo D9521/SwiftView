@@ -86,19 +86,19 @@ const KEYBOARD_ROWS: [(&str, &str, &str); 16] = [
         "順時針 90° / 逆時針 90° / 水平翻轉 / 垂直翻轉",
     ),
     (
-        "Ctrl+C / Ctrl+V",
-        "剪貼簿",
-        "複製目前影像 / 從剪貼簿直接貼上檔案或圖片",
+        "Ctrl+C / Ctrl+Alt+S",
+        "匯出",
+        "複製原圖 / 原樣另存目前畫面（Ctrl+Shift+Alt+C 複製縮放後畫面）",
     ),
     (
-        "Ctrl+Enter / Ctrl+E",
+        "Ctrl+V / Ctrl+E / Ctrl+Enter",
         "檔案",
-        "在檔案總管中顯示 / 使用外部關聯程式開啟",
+        "剪貼簿貼上 / 外部程式開啟 / 在檔案總管中顯示",
     ),
     (
-        "Ins / Delete / Shift+拖放",
-        "檔案",
-        "快速複製至資料夾 / 移至回收筒 / 附加至目前清單",
+        "Ins / Ctrl+Shift+1~4 / Del",
+        "整理",
+        "複製或移動至 4 組相片資料夾 / 移至資源回收筒（Shift+拖放加入清單）",
     ),
     (
         "Ctrl+A / Tab / Enter",

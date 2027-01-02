@@ -29,6 +29,8 @@ pub enum SubmenuKind {
     Jump,
     Rotate,
     Zoom,
+    PhotoFolders,
+    Wallpaper,
 }
 
 #[derive(Debug, Clone)]
@@ -699,9 +701,23 @@ fn build_main_view_rows(ctx: ContextMenuContext) -> Vec<MenuRow> {
 fn build_main_file_rows(ctx: ContextMenuContext) -> Vec<MenuRow> {
     vec![
         action_row(
-            "複製影像至剪貼簿",
+            "按目前畫面另存...",
+            "Ctrl+Alt+S",
+            MenuCommand::SaveDisplayAs,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "複製原圖至剪貼簿",
             "Ctrl+C",
             MenuCommand::CopyImage,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "複製目前顯示畫面",
+            "Ctrl+Shift+Alt+C",
+            MenuCommand::CopyDisplayedView,
             ctx.has_image,
             false,
         ),
@@ -733,20 +749,8 @@ fn build_main_file_rows(ctx: ContextMenuContext) -> Vec<MenuRow> {
             ctx.has_fs_file,
             false,
         ),
-        action_row(
-            "複製到圖片資料夾",
-            "Ins",
-            MenuCommand::QuickCopyFirst,
-            ctx.has_image && ctx.has_copy_folder,
-            false,
-        ),
-        action_row(
-            "設定為桌面背景",
-            "",
-            MenuCommand::SetAsWallpaper,
-            ctx.has_fs_file,
-            false,
-        ),
+        sub_row("複製／移動至相片資料夾", "Ins", SubmenuKind::PhotoFolders),
+        sub_row("設定為桌面背景", "", SubmenuKind::Wallpaper),
     ]
 }
 
@@ -757,7 +761,69 @@ fn build_submenu_rows(kind: SubmenuKind, ctx: ContextMenuContext) -> Vec<MenuRow
         SubmenuKind::Jump => build_jump_submenu(ctx),
         SubmenuKind::Rotate => build_rotate_submenu(ctx),
         SubmenuKind::Zoom => build_zoom_submenu(ctx),
+        SubmenuKind::PhotoFolders => build_photo_folders_submenu(ctx),
+        SubmenuKind::Wallpaper => build_wallpaper_submenu(ctx),
     }
+}
+
+fn build_photo_folders_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
+    vec![
+        action_row(
+            "相片資料夾 1",
+            "Ins",
+            MenuCommand::PhotoSlot1,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "相片資料夾 2",
+            "Ctrl+Shift+2",
+            MenuCommand::PhotoSlot2,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "相片資料夾 3",
+            "Ctrl+Shift+3",
+            MenuCommand::PhotoSlot3,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "相片資料夾 4",
+            "Ctrl+Shift+4",
+            MenuCommand::PhotoSlot4,
+            ctx.has_image,
+            false,
+        ),
+        MenuRow::Separator,
+        action_row(
+            "管理相片資料夾...",
+            "F5",
+            MenuCommand::OpenSettings,
+            true,
+            false,
+        ),
+    ]
+}
+
+fn build_wallpaper_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
+    vec![
+        action_row(
+            "設為目前螢幕桌布 (含 ICC)",
+            "",
+            MenuCommand::SetWallpaperCurrent,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "設為所有螢幕桌布 (含 ICC)",
+            "",
+            MenuCommand::SetWallpaperAll,
+            ctx.has_image,
+            false,
+        ),
+    ]
 }
 
 fn build_jump_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {

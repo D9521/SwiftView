@@ -14,6 +14,7 @@ pub const MIN_CACHE_BUDGET_MB: u32 = 64;
 pub const MAX_CACHE_BUDGET_MB: u32 = 4096;
 pub const MAX_RECENT_FILES: usize = 10;
 pub const MAX_COPY_FOLDERS: usize = 8;
+pub const PHOTO_FOLDER_SLOT_COUNT: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -253,12 +254,29 @@ impl Default for PerformanceConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhotoFolderAction {
+    #[default]
+    Copy,
+    Move,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PhotoFolderSlot {
+    pub name: String,
+    pub path: String,
+    pub action: PhotoFolderAction,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileConfig {
     pub enable_archives: bool,
     pub loop_navigation: bool,
     pub copy_to_folders: Vec<String>,
+    pub photo_folder_slots: [PhotoFolderSlot; PHOTO_FOLDER_SLOT_COUNT],
     pub recent_files: Vec<String>,
     pub slideshow_interval_ms: u32,
 }
@@ -269,6 +287,11 @@ impl Default for FileConfig {
             enable_archives: true,
             loop_navigation: false,
             copy_to_folders: Vec::new(),
+            photo_folder_slots: std::array::from_fn(|i| PhotoFolderSlot {
+                name: format!("相片資料夾 {}", i + 1),
+                path: String::new(),
+                action: PhotoFolderAction::Copy,
+            }),
             recent_files: Vec::new(),
             slideshow_interval_ms: 3000,
         }
@@ -299,6 +322,38 @@ impl AppConfig {
         self.files.slideshow_interval_ms = self.files.slideshow_interval_ms.clamp(500, 30_000);
         self.files.copy_to_folders.truncate(MAX_COPY_FOLDERS);
         self.files.recent_files.truncate(MAX_RECENT_FILES);
+        self.migrate_legacy_photo_folders();
+    }
+
+    fn migrate_legacy_photo_folders(&mut self) {
+        for (i, slot) in self.files.photo_folder_slots.iter_mut().enumerate() {
+            if slot.name.trim().is_empty() {
+                slot.name = format!("相片資料夾 {}", i + 1);
+            }
+        }
+        let all_empty = self
+            .files
+            .photo_folder_slots
+            .iter()
+            .all(|s| s.path.trim().is_empty());
+        if all_empty && !self.files.copy_to_folders.is_empty() {
+            for (slot, legacy_path) in self
+                .files
+                .photo_folder_slots
+                .iter_mut()
+                .zip(self.files.copy_to_folders.iter())
+            {
+                slot.path = legacy_path.clone();
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn has_any_photo_folder(&self) -> bool {
+        self.files
+            .photo_folder_slots
+            .iter()
+            .any(|s| !s.path.trim().is_empty())
     }
 
     #[must_use]

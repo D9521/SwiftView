@@ -1,13 +1,15 @@
 //! Declarative builders for tabs 5..=9 (Mouse, Bookmarks, Folders, Misc, About).
 
 use swiftview_core::config::{
-    AppConfig, DoubleClickAction, EdgeTurnDebounce, MiddleClickAction, WheelBehavior,
+    AppConfig, DoubleClickAction, EdgeTurnDebounce, MiddleClickAction, PhotoFolderAction,
+    WheelBehavior,
 };
 
 use super::layout::{
-    ControlId, SettingsPageLayout, push_section_heading, push_segment_card, push_toggle_card,
-    push_wrapped_card,
+    CARD_GAP, CARD_PAD_X, ControlBox, ControlId, ControlKind, LabelStyle, SettingsPageLayout,
+    TextBox, push_section_heading, push_segment_card, push_toggle_card, push_wrapped_card,
 };
+use crate::widgets::RectF;
 
 pub(super) fn build_tab_mouse(
     l: &mut SettingsPageLayout,
@@ -191,7 +193,7 @@ pub(super) fn build_tab_bookmarks(
     w: f32,
     cfg: &AppConfig,
 ) -> f32 {
-    let y = push_section_heading(l, x, y, w, "書籤與最近查看歷史紀錄");
+    let y = push_section_heading(l, x, y, w, "書籤管理器與閱讀記憶");
     let y = push_segment_card(
         l,
         x,
@@ -203,24 +205,74 @@ pub(super) fn build_tab_bookmarks(
             cfg.files.recent_files.len()
         ),
         &[
-            (ControlId::OpenConfigDir, "開啟設定資料夾", false),
-            (ControlId::ClearRecents, "清除最近紀錄", false),
+            (
+                ControlId::ImportHoneyviewBookmarks,
+                "匯入 Honeyview...",
+                false,
+            ),
             (ControlId::ClearReadingHistory, "清除閱讀記憶", false),
-            (ControlId::ClearBookmarks, "清空所有書籤", false),
+            (ControlId::ClearRecents, "清除最近紀錄", false),
+            (ControlId::ClearBookmarks, "清空書籤", false),
         ],
     );
-    let list_text = if cfg.view.bookmarks.is_empty() {
-        "目前尚未加入任何書籤。看圖時可點擊頂部「書籤」或右鍵選單「加入書籤 (Alt+B)」。".to_owned()
-    } else {
-        cfg.view
-            .bookmarks
-            .iter()
-            .take(12)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    push_wrapped_card(l, x, y, w, 190.0, list_text)
+    if cfg.view.bookmarks.is_empty() {
+        return push_wrapped_card(
+            l,
+            x,
+            y,
+            w,
+            110.0,
+            "目前尚未加入任何書籤。看圖時按 Alt+B 加入書籤，或點擊上方「匯入 Honeyview...」匯入舊版書籤檔案。".to_owned(),
+        );
+    }
+    push_bookmark_list_card(l, x, y, w, &cfg.view.bookmarks)
+}
+
+fn push_bookmark_list_card(
+    l: &mut SettingsPageLayout,
+    x: f32,
+    y: f32,
+    w: f32,
+    bookmarks: &[String],
+) -> f32 {
+    let row_h = 40.0;
+    let card_h = bookmarks.len() as f32 * row_h + 8.0;
+    l.card_rects.push(RectF::new(x, y, w, card_h));
+
+    let btn_w = 54.0;
+    let btn_h = 26.0;
+    let btn_gap = 6.0;
+    let del_x = x + w - CARD_PAD_X - btn_w;
+    let open_x = del_x - btn_gap - btn_w;
+    let text_w = (open_x - (x + CARD_PAD_X) - 10.0).max(120.0);
+
+    for (idx, path) in bookmarks.iter().enumerate() {
+        let ry = y + 4.0 + idx as f32 * row_h;
+        if idx > 0 {
+            l.row_dividers.push((x + 12.0, x + w - 12.0, ry));
+        }
+        let btn_y = ry + (row_h - btn_h) * 0.5;
+        l.texts.push(TextBox {
+            rect: RectF::new(x + CARD_PAD_X, ry, text_w, row_h),
+            text: path.clone(),
+            style: LabelStyle::TableCell,
+        });
+        l.controls.push(ControlBox {
+            id: ControlId::OpenBookmark(idx),
+            rect: RectF::new(open_x, btn_y, btn_w, btn_h),
+            kind: ControlKind::SecondaryButton("開啟"),
+            active: false,
+            in_content_scroll: true,
+        });
+        l.controls.push(ControlBox {
+            id: ControlId::RemoveBookmark(idx),
+            rect: RectF::new(del_x, btn_y, btn_w, btn_h),
+            kind: ControlKind::GhostButton("刪除"),
+            active: false,
+            in_content_scroll: true,
+        });
+    }
+    y + card_h + CARD_GAP
 }
 
 pub(super) fn build_tab_folders(
@@ -230,24 +282,49 @@ pub(super) fn build_tab_folders(
     w: f32,
     cfg: &AppConfig,
 ) -> f32 {
-    let y = push_section_heading(l, x, y, w, "「複製到」圖片資料夾管理");
-    let y = push_segment_card(
+    let mut y = push_section_heading(
         l,
         x,
         y,
         w,
-        "按 Ins 鍵或右鍵「複製到圖片資料夾」可一鍵複製至第一個目標資料夾",
-        &[
-            (ControlId::AddCopyFolder, "新增資料夾...", false),
-            (ControlId::ClearCopyFolders, "清空目標清單", false),
-        ],
+        "4 組相片資料夾槽位（Ins＝槽位 1，Ctrl+Shift+1~4 對應各槽位）",
     );
-    let folder_text = if cfg.files.copy_to_folders.is_empty() {
-        "尚未設定快捷目標資料夾。點擊「新增資料夾...」以加入常用分類目錄。".to_owned()
-    } else {
-        cfg.files.copy_to_folders.join("\n")
-    };
-    push_wrapped_card(l, x, y, w, 210.0, folder_text)
+    for (idx, slot) in cfg.files.photo_folder_slots.iter().enumerate() {
+        let path_label = if slot.path.trim().is_empty() {
+            "（尚未設定目標資料夾）"
+        } else {
+            slot.path.as_str()
+        };
+        let is_move = slot.action == PhotoFolderAction::Move;
+        let action_label = if is_move {
+            "模式：移動（原檔移出）"
+        } else {
+            "模式：複製（保留原檔）"
+        };
+        let shortcut = if idx == 0 {
+            "Ins / Ctrl+Shift+1"
+        } else if idx == 1 {
+            "Shift+Ins / Ctrl+Shift+2"
+        } else if idx == 2 {
+            "Ctrl+Shift+3"
+        } else {
+            "Ctrl+Shift+4"
+        };
+        let title = format!("槽位 {} ({shortcut})：{path_label}", idx + 1);
+        y = push_segment_card(
+            l,
+            x,
+            y,
+            w,
+            &title,
+            &[
+                (ControlId::PickPhotoSlot(idx), "選擇資料夾...", false),
+                (ControlId::TogglePhotoSlotAction(idx), action_label, is_move),
+                (ControlId::ClearPhotoSlot(idx), "清除槽位", false),
+            ],
+        );
+    }
+    y
 }
 
 pub(super) fn build_tab_misc(

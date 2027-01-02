@@ -174,6 +174,10 @@ impl AppController {
                 self.clear_reading_history();
                 None
             }
+            SettingsAction::OpenBookmark(idx) => {
+                self.open_bookmark_by_index(idx);
+                None
+            }
             SettingsAction::CloseRequested => {
                 self.flush_config_if_dirty();
                 self.flush_history_if_dirty();

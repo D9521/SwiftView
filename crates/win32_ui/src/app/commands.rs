@@ -1,6 +1,6 @@
 //! Menu, toolbar, pill bar, dark context menu, clipboard, file, and slideshow commands.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use swiftview_core::config::{MiddleClickAction, SortOrder};
@@ -20,10 +20,11 @@ use crate::context_menu::{ContextMenuContext, DarkContextMenu};
 use crate::menu::{
     ClipboardContent, MenuCommand, MenuSelection, confirm_recycle_dialog, copy_image_to_clipboard,
     copy_text_to_clipboard, move_to_recycle_bin, open_with_external, paste_from_clipboard,
-    pick_folder, pick_open_file, reveal_in_explorer, set_desktop_wallpaper, show_bookmark_menu,
-    show_copy_to_menu, show_file_menu, show_group_menu, show_image_menu, show_zoom_menu,
+    pick_folder, pick_open_file, reveal_in_explorer, show_bookmark_menu, show_copy_to_menu,
+    show_file_menu, show_group_menu, show_image_menu, show_zoom_menu,
 };
 use crate::overlay::HitTarget;
+use crate::wallpaper::MonitorTarget;
 
 impl AppController {
     pub fn open_dark_context_menu(&mut self, x_dip: f32, y_dip: f32) {
@@ -40,7 +41,7 @@ impl AppController {
         let ctx = ContextMenuContext {
             has_image: self.source.is_some(),
             has_fs_file: has_fs,
-            has_copy_folder: !self.config.files.copy_to_folders.is_empty(),
+            has_copy_folder: self.config.has_any_photo_folder(),
             view_mode: self.view_mode,
             cover_alone: self.config.view.double_page_cover_alone,
             stretch_small_images: self.config.view.stretch_small_images,
@@ -252,7 +253,7 @@ impl AppController {
                     self.open_path(Path::new(&p));
                 }
             }
-            MenuSelection::CopyToFolder(idx) => self.copy_current_to_folder(idx),
+            MenuSelection::CopyToFolder(idx) => self.transfer_current_to_photo_slot(idx),
             MenuSelection::OpenBookmark(idx) => {
                 if idx == 999 {
                     self.toggle_current_bookmark();
@@ -457,6 +458,8 @@ impl AppController {
                 }
             }
             MenuCommand::CopyImage => self.copy_current_image_to_clipboard(),
+            MenuCommand::CopyDisplayedView => self.copy_displayed_view_to_clipboard(),
+            MenuCommand::SaveDisplayAs => self.save_current_display_as(),
             MenuCommand::PasteImage => self.paste_from_windows_clipboard(),
             MenuCommand::OpenExternal => {
                 if let Some(p) = self
@@ -467,8 +470,25 @@ impl AppController {
                     open_with_external(self.hwnd, &p);
                 }
             }
-            MenuCommand::SetAsWallpaper => self.set_current_as_wallpaper(),
-            MenuCommand::QuickCopyFirst => self.copy_current_to_folder(0),
+            MenuCommand::MoveToRecycleBin => self.delete_current_to_recycle_bin(),
+            other => self.handle_nav_photo_wallpaper_cmd(other),
+        }
+    }
+
+    fn handle_nav_photo_wallpaper_cmd(&mut self, cmd: MenuCommand) {
+        match cmd {
+            MenuCommand::SetAsWallpaper | MenuCommand::SetWallpaperCurrent => {
+                self.set_wallpaper_for_target(MonitorTarget::CurrentMonitor);
+            }
+            MenuCommand::SetWallpaperAll => {
+                self.set_wallpaper_for_target(MonitorTarget::AllMonitors);
+            }
+            MenuCommand::QuickCopyFirst | MenuCommand::PhotoSlot1 => {
+                self.transfer_current_to_photo_slot(0);
+            }
+            MenuCommand::PhotoSlot2 => self.transfer_current_to_photo_slot(1),
+            MenuCommand::PhotoSlot3 => self.transfer_current_to_photo_slot(2),
+            MenuCommand::PhotoSlot4 => self.transfer_current_to_photo_slot(3),
             MenuCommand::PrevSiblingSource => self.switch_adjacent_source(-1),
             MenuCommand::NextSiblingSource => self.switch_adjacent_source(1),
             MenuCommand::JumpPrev10 => self.jump_pages_by(-10),
@@ -476,7 +496,6 @@ impl AppController {
             MenuCommand::JumpPrev100 => self.jump_pages_by(-100),
             MenuCommand::JumpNext100 => self.jump_pages_by(100),
             MenuCommand::JumpRandom => self.jump_random_page(),
-            MenuCommand::MoveToRecycleBin => self.delete_current_to_recycle_bin(),
             MenuCommand::AddCopyFolder => {
                 if let Some(folder) = pick_folder(self.hwnd) {
                     let s = folder.to_string_lossy().into_owned();
@@ -544,21 +563,6 @@ impl AppController {
                 self.show_toast("已從剪貼簿貼上影像");
             }
             None => self.show_toast("剪貼簿中沒有可用的影像或檔案"),
-        }
-    }
-
-    fn set_current_as_wallpaper(&mut self) {
-        let Some(p) = self
-            .source
-            .as_ref()
-            .and_then(|s| s.fs_path_for_entry(self.current_index))
-        else {
-            self.show_toast("僅支援將本機檔案設為桌面背景");
-            return;
-        };
-        match set_desktop_wallpaper(&p) {
-            Ok(()) => self.show_toast("已設定為 Windows 桌面背景"),
-            Err(e) => self.show_toast(e),
         }
     }
 
@@ -687,31 +691,6 @@ impl AppController {
                 }
             }
             Err(e) => self.show_toast(format!("移至資源回收筒失敗：{e}")),
-        }
-    }
-
-    fn copy_current_to_folder(&mut self, folder_idx: usize) {
-        let Some(dest_dir) = self.config.files.copy_to_folders.get(folder_idx).cloned() else {
-            self.show_toast("請先於「複製到」或設定中新增目標資料夾");
-            return;
-        };
-        let Some(src) = &self.source else {
-            return;
-        };
-        let Some(entry) = src.entries().get(self.current_index) else {
-            return;
-        };
-        let dest = PathBuf::from(&dest_dir).join(&entry.display_name);
-        let res = if let Some(fs_path) = src.fs_path_for_entry(self.current_index) {
-            std::fs::copy(fs_path, &dest).map(|_| ())
-        } else {
-            src.read_bytes(self.current_index)
-                .map_err(|e| std::io::Error::other(e.to_string()))
-                .and_then(|bytes| std::fs::write(&dest, bytes))
-        };
-        match res {
-            Ok(()) => self.show_toast(format!("已複製至 {dest_dir}")),
-            Err(e) => self.show_toast(format!("複製失敗：{e}")),
         }
     }
 

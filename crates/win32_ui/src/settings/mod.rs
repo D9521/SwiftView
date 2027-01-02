@@ -47,6 +47,7 @@ pub enum SettingsAction {
     None,
     ConfigChanged,
     ClearReadingHistory,
+    OpenBookmark(usize),
     CloseRequested,
 }
 

@@ -1,6 +1,7 @@
 //! Main window `AppController` core state, navigation, preload orchestration,
 //! debounced SSD-friendly config persistence, and low-power minimize lifecycle.
 
+mod actions_ext;
 mod commands;
 mod reading_state;
 mod render_pass;

@@ -1,10 +1,12 @@
 //! Click handlers and `AppConfig` mutations for the `F5` Settings window.
 
-use swiftview_core::config::AppConfig;
+use swiftview_core::bookmarks::import_honeyview_bookmarks_from_file;
+use swiftview_core::config::{AppConfig, PhotoFolderAction};
 use windows::Win32::Foundation::HWND;
 
 use super::SettingsAction;
 use super::layout::ControlId;
+use crate::export::pick_bookmark_import_file;
 use crate::menu::{
     export_config_backup, open_dir_in_explorer, open_windows_default_apps, pick_folder,
 };
@@ -53,6 +55,13 @@ pub(super) fn apply_control_click(
         ControlId::ClearReadingHistory => {
             *status_hint = "已清除所有資料夾／壓縮檔閱讀記憶".to_owned();
             return SettingsAction::ClearReadingHistory;
+        }
+        ControlId::OpenBookmark(idx) => {
+            *status_hint = format!("已跳轉至書籤 #{}", idx + 1);
+            return SettingsAction::OpenBookmark(idx);
+        }
+        ControlId::ImportHoneyviewBookmarks => {
+            return import_bookmarks_via_dialog(hwnd, status_hint, cfg);
         }
         other => apply_setting_mutation(other, hwnd, cfg),
     }
@@ -134,17 +143,69 @@ fn apply_perf_mouse_misc_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig
         ControlId::ScrollStep(px) => cfg.mouse.wheel_scroll_step_px = px,
         ControlId::ToggleInvertWheel => cfg.mouse.invert_wheel_turn = !cfg.mouse.invert_wheel_turn,
         ControlId::SlideshowMs(ms) => cfg.files.slideshow_interval_ms = ms,
-        ControlId::AddCopyFolder => {
-            if let Some(folder) = pick_folder(hwnd) {
-                let s = folder.to_string_lossy().into_owned();
-                if !cfg.files.copy_to_folders.contains(&s) {
-                    cfg.files.copy_to_folders.push(s);
-                }
+        other => apply_folders_bookmarks_mutation(other, hwnd, cfg),
+    }
+}
+
+fn apply_folders_bookmarks_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
+    match id {
+        ControlId::PickPhotoSlot(idx) => {
+            if let Some(slot) = cfg.files.photo_folder_slots.get_mut(idx)
+                && let Some(folder) = pick_folder(hwnd)
+            {
+                slot.path = folder.to_string_lossy().into_owned();
             }
         }
-        ControlId::ClearCopyFolders => cfg.files.copy_to_folders.clear(),
+        ControlId::TogglePhotoSlotAction(idx) => {
+            if let Some(slot) = cfg.files.photo_folder_slots.get_mut(idx) {
+                slot.action = match slot.action {
+                    PhotoFolderAction::Copy => PhotoFolderAction::Move,
+                    PhotoFolderAction::Move => PhotoFolderAction::Copy,
+                };
+            }
+        }
+        ControlId::ClearPhotoSlot(idx) => {
+            if let Some(slot) = cfg.files.photo_folder_slots.get_mut(idx) {
+                slot.path.clear();
+                slot.action = PhotoFolderAction::Copy;
+            }
+        }
+        ControlId::RemoveBookmark(idx) => {
+            if idx < cfg.view.bookmarks.len() {
+                cfg.view.bookmarks.remove(idx);
+            }
+        }
         ControlId::ClearRecents => cfg.files.recent_files.clear(),
         ControlId::ClearBookmarks => cfg.view.bookmarks.clear(),
         _ => {}
+    }
+}
+
+fn import_bookmarks_via_dialog(
+    hwnd: HWND,
+    status_hint: &mut String,
+    cfg: &mut AppConfig,
+) -> SettingsAction {
+    let Some(file_path) = pick_bookmark_import_file(hwnd) else {
+        return SettingsAction::None;
+    };
+    match import_honeyview_bookmarks_from_file(&file_path, &cfg.view.bookmarks, true) {
+        Ok(res) => {
+            let added_count = res.added.len();
+            cfg.view.bookmarks.extend(res.added);
+            *status_hint = format!(
+                "已匯入 {added_count} 筆書籤（略過 {} 重複 / {} 不存在）",
+                res.skipped_duplicate, res.skipped_missing
+            );
+            if added_count > 0 {
+                SettingsAction::ConfigChanged
+            } else {
+                SettingsAction::None
+            }
+        }
+        Err(err) => {
+            *status_hint = format!("匯入書籤失敗：{err}");
+            SettingsAction::None
+        }
     }
 }

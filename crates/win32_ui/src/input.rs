@@ -376,8 +376,7 @@ fn dispatch_modifier_key(
 }
 
 fn dispatch_ctrl_key(app: &mut AppController, hwnd: HWND, vk: u16, shift: bool, alt: bool) -> bool {
-    if !shift && !alt && (b'1' as u16..=b'9' as u16).contains(&vk) {
-        app.set_slideshow_interval_secs(u32::from(vk - b'0' as u16));
+    if dispatch_ctrl_combo_shortcut(app, vk, shift, alt) {
         return true;
     }
     match vk {
@@ -404,6 +403,26 @@ fn dispatch_ctrl_key(app: &mut AppController, hwnd: HWND, vk: u16, shift: bool, 
         _ => return false,
     }
     true
+}
+
+fn dispatch_ctrl_combo_shortcut(app: &mut AppController, vk: u16, shift: bool, alt: bool) -> bool {
+    if !shift && !alt && (b'1' as u16..=b'9' as u16).contains(&vk) {
+        app.set_slideshow_interval_secs(u32::from(vk - b'0' as u16));
+        return true;
+    }
+    if shift && !alt && (b'1' as u16..=b'4' as u16).contains(&vk) {
+        app.transfer_current_to_photo_slot(usize::from(vk - b'1' as u16));
+        return true;
+    }
+    if alt && !shift && vk == b'S' as u16 {
+        app.handle_menu_command(MenuCommand::SaveDisplayAs);
+        return true;
+    }
+    if shift && alt && vk == b'C' as u16 {
+        app.handle_menu_command(MenuCommand::CopyDisplayedView);
+        return true;
+    }
+    false
 }
 
 fn dispatch_alt_key(app: &mut AppController, vk: u16) -> bool {
@@ -520,7 +539,11 @@ fn dispatch_zoom_or_tool_key(app: &mut AppController, vk: u16, shift: bool) {
         k if k == b'H' as u16 => app.handle_menu_command(MenuCommand::FlipH),
         k if k == b'V' as u16 => app.handle_menu_command(MenuCommand::FlipV),
         k if k == VK_TAB.0 => app.handle_menu_command(MenuCommand::ToggleExif),
-        k if k == VK_INSERT.0 => app.handle_menu_command(MenuCommand::QuickCopyFirst),
+        k if k == VK_INSERT.0 => app.handle_menu_command(if shift {
+            MenuCommand::PhotoSlot2
+        } else {
+            MenuCommand::PhotoSlot1
+        }),
         k if k == VK_DELETE.0 => app.delete_current_to_recycle_bin(),
         _ => {}
     }

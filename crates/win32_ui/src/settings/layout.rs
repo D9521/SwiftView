@@ -108,9 +108,13 @@ pub enum ControlId {
     ClearRecents,
     ClearReadingHistory,
     ClearBookmarks,
-    // Tab 7: Image Folders
-    AddCopyFolder,
-    ClearCopyFolders,
+    ImportHoneyviewBookmarks,
+    OpenBookmark(usize),
+    RemoveBookmark(usize),
+    // Tab 7: Image Folders (4 configurable slots)
+    PickPhotoSlot(usize),
+    TogglePhotoSlotAction(usize),
+    ClearPhotoSlot(usize),
     // Tab 8: Misc
     SlideshowMs(u32),
     ToggleReleaseGpuMinimize,
