@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bcndecode.workspace = true
 crossbeam-channel.workspace = true
 gif.workspace = true
 jxl-oxide.workspace = true
@@ -16,6 +17,7 @@ libloading.workspace = true
 libwebp-sys2.workspace = true
 moxcms.workspace = true
 png.workspace = true
+resvg.workspace = true
 serde.workspace = true
 sevenz-rust2.workspace = true
 thiserror.workspace = true

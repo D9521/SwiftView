@@ -6,8 +6,8 @@ use std::path::Path;
 /// Supported image extensions (lowercase, without leading dot).
 pub const SUPPORTED_IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "webp", "jxl", "gif", "avif", "heic", "heif", "hif",
-    "bmp", "dib", "tif", "tiff", "ico", "jxr", "wdp", "hdp", "dng", "cr2", "cr3", "nef", "arw",
-    "orf", "raf", "rw2", "pef", "srw",
+    "bmp", "dib", "tif", "tiff", "ico", "jxr", "wdp", "hdp", "qoi", "tga", "dds", "psd", "psb",
+    "svg", "svgz", "dng", "cr2", "cr3", "nef", "arw", "orf", "raf", "rw2", "pef", "srw",
 ];
 
 /// Supported archive extensions (lowercase, without leading dot).

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod color_profile;
 pub mod context_menu;
 pub mod export;
 pub mod fonts;

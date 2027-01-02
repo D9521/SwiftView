@@ -2,7 +2,7 @@
 //! and top-level tab dispatch into `tabs_extra` (tabs 5..=9).
 
 use swiftview_core::config::{
-    AppConfig, DefaultViewPreset, DefaultZoomPreset, PillScale, SortOrder,
+    AppConfig, ColorManagementMode, DefaultViewPreset, DefaultZoomPreset, PillScale, SortOrder,
 };
 
 use super::layout::{
@@ -12,7 +12,7 @@ use super::layout::{
 use super::tabs_extra;
 use crate::widgets::RectF;
 
-const ASSOC_ROWS: [(&str, &str, bool); 14] = [
+const ASSOC_ROWS: [(&str, &str, bool); 17] = [
     ("通用影像格式", "解碼引擎", true),
     ("jpg / jpeg / jfif", "zune-jpeg SIMD + WIC 備援", false),
     (
@@ -25,23 +25,34 @@ const ASSOC_ROWS: [(&str, &str, bool); 14] = [
         "純 Rust GIF + Windows 原生 WIC",
         false,
     ),
-    ("現代高壓縮格式", "解碼引擎", true),
+    ("現代與專業格式", "解碼引擎", true),
     ("webp (含動畫)", "原生 C libwebp FFI", false),
-    ("jxl (JPEG XL)", "jxl-oxide 純 Rust", false),
-    ("avif / heic / heif", "Windows 原生 WIC 延伸模組", false),
+    ("jxl (JPEG XL)", "jxl-oxide 純 Rust（含 EXIF/XMP）", false),
+    (
+        "avif (含動畫) / heic / heif",
+        "Windows WIC 延伸模組 + avis 影格定時",
+        false,
+    ),
+    ("qoi / tga", "純 Rust 零依賴解碼器", false),
+    ("dds (BC1–BC7 / RGBA)", "純 Rust bcndecode + WIC", false),
+    (
+        "psd / psb (8/16/32-bit)",
+        "純 Rust 合成層解碼（含 EXIF/XMP）",
+        false,
+    ),
+    ("svg / svgz", "輕量純 Rust resvg 向量渲染", false),
     ("相機 RAW 格式", "解碼引擎", true),
     (
-        "dng / cr2 / cr3 / nef / arw",
-        "Windows RAW WIC 編解碼器",
+        "dng / cr2 / cr3 / nef / arw / raf / orf / rw2",
+        "內嵌 JPEG 極速秒開 + 完整 WIC 切換 (Alt+D)",
         false,
     ),
     ("漫畫壓縮檔（零解壓直讀）", "讀取方式", true),
-    ("zip / cbz", "純 Rust 記憶體串流", false),
-    ("7z / cb7", "sevenz-rust2 記憶體串流", false),
+    ("zip / cbz / 7z / cb7", "純 Rust 記憶體串流", false),
     ("rar / cbr", "動態載入 UnRAR64.dll", false),
 ];
 
-const KEYBOARD_ROWS: [(&str, &str, &str); 16] = [
+const KEYBOARD_ROWS: [(&str, &str, &str); 17] = [
     ("快速鍵", "分類", "功能說明"),
     (
         "← / → / Space / Backspace",
@@ -86,6 +97,11 @@ const KEYBOARD_ROWS: [(&str, &str, &str); 16] = [
         "順時針 90° / 逆時針 90° / 水平翻轉 / 垂直翻轉",
     ),
     (
+        "Alt+I / Alt+D / Ctrl+Shift+E",
+        "色彩",
+        "切換多螢幕 ICC 模式 / 切換 RAW 預覽 / 複製 EXIF",
+    ),
+    (
         "Ctrl+C / Ctrl+Alt+S",
         "匯出",
         "複製原圖 / 原樣另存目前畫面（Ctrl+Shift+Alt+C 複製縮放後畫面）",
@@ -103,7 +119,7 @@ const KEYBOARD_ROWS: [(&str, &str, &str); 16] = [
     (
         "Ctrl+A / Tab / Enter",
         "視窗",
-        "最上層顯示 / 切換 EXIF 資訊浮層 / 全螢幕",
+        "最上層顯示 / 切換單雙頁 EXIF 資訊浮層 / 全螢幕",
     ),
     (
         "F5 / Esc",
@@ -317,9 +333,9 @@ fn build_tab_image(l: &mut SettingsPageLayout, x: f32, y: f32, w: f32, cfg: &App
                 p.auto_rotate_exif,
             ),
             (
-                "啟用內嵌 ICC 色彩管理 (moxcms SIMD → sRGB)",
-                ControlId::ToggleIcc,
-                p.enable_icc,
+                "相機 RAW 優先極速開啟內嵌 JPEG 預覽 (Alt+D 切換完整解碼)",
+                ControlId::ToggleRawPreview,
+                p.prefer_raw_preview,
             ),
             (
                 "啟用 HDR 寬色域輸出（僅系統支援顯示器有效）",
@@ -348,10 +364,44 @@ fn build_tab_image(l: &mut SettingsPageLayout, x: f32, y: f32, w: f32, cfg: &App
             ),
         ],
     );
+    let y = push_color_management_card(l, x, y, w, p.color_management);
     let y = push_image_cache_cards(l, x, y, w, cfg);
     let y = push_default_zoom_card(l, x, y, w, v.default_zoom);
     let y = push_default_view_card(l, x, y, w, v.default_view_mode);
     push_strip_gap_card(l, x, y, w, v.strip_gap_px)
+}
+
+fn push_color_management_card(
+    l: &mut SettingsPageLayout,
+    x: f32,
+    y: f32,
+    w: f32,
+    mode: ColorManagementMode,
+) -> f32 {
+    push_segment_card(
+        l,
+        x,
+        y,
+        w,
+        "多顯示器 ICC / ICM 色彩管理模式 (Alt+I 快速切換)",
+        &[
+            (
+                ControlId::ColorMode(ColorManagementMode::AutoMonitorIcc),
+                "自動多螢幕 ICC",
+                mode == ColorManagementMode::AutoMonitorIcc,
+            ),
+            (
+                ControlId::ColorMode(ColorManagementMode::SrgbOnly),
+                "僅 sRGB",
+                mode == ColorManagementMode::SrgbOnly,
+            ),
+            (
+                ControlId::ColorMode(ColorManagementMode::Disabled),
+                "關閉 ICC",
+                mode == ColorManagementMode::Disabled,
+            ),
+        ],
+    )
 }
 
 fn push_image_cache_cards(

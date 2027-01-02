@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Result as WinResult;
 
 use self::reading_state::ReadingRuntimeState;
+use crate::color_profile::MonitorIccTracker;
 use crate::context_menu::DarkContextMenu;
 use crate::graphics::{GraphicsContext, WindowSwapTarget};
 use crate::overlay::{HitTarget, OverlayLayout};
@@ -103,6 +104,7 @@ pub struct AppController {
     pub settings_win: Option<Box<SettingsWindow>>,
     pub is_minimized: bool,
     pub reading: ReadingRuntimeState,
+    pub monitor_icc: MonitorIccTracker,
     config_dirty: bool,
     last_saved_toml: String,
 }
@@ -166,6 +168,7 @@ impl AppController {
             settings_win: None,
             is_minimized: false,
             reading: ReadingRuntimeState::load(),
+            monitor_icc: MonitorIccTracker::for_hwnd(hwnd),
             config_dirty: false,
             last_saved_toml,
         })

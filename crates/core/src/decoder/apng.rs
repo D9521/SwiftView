@@ -6,8 +6,8 @@ use png::{BlendOp, ColorType, DisposeOp, FrameControl, Reader};
 
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
-    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgb8, apply_icc_rgba8,
-    detect_has_alpha, rgba8_to_bgra8_premul, validate_dimensions,
+    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgb8_to,
+    apply_icc_rgba8_to, detect_has_alpha, rgba8_to_bgra8_premul, validate_dimensions,
 };
 
 const PNG_SIG: &[u8; 8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -40,12 +40,19 @@ pub fn has_apng_actl(bytes: &[u8]) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+struct IccPair<'a> {
+    src: Option<&'a [u8]>,
+    dst: Option<&'a [u8]>,
+}
+
 /// Decodes and composites all frames of an Animated PNG (APNG) respecting sub-frame offsets,
 /// `DisposeOp`, `BlendOp`, ICC color management, EXIF orientation, and hard memory/frame caps.
 pub fn decode_apng(
     mut reader: Reader<Cursor<&[u8]>>,
     num_frames: u32,
     icc_profile: Option<&[u8]>,
+    monitor_icc: Option<&[u8]>,
     exif: ExifSummary,
 ) -> Result<DecodedImage, DecodeError> {
     let canvas_w = reader.info().width;
@@ -75,13 +82,17 @@ pub fn decode_apng(
         .unwrap_or(MAX_ANIMATION_FRAMES)
         .min(MAX_ANIMATION_FRAMES);
 
+    let icc = IccPair {
+        src: icc_profile,
+        dst: monitor_icc,
+    };
     let (frames, has_icc) = decode_apng_frames(
         &mut reader,
         &mut raw,
         &mut canvas,
         (canvas_w, canvas_h),
         max_frames,
-        icc_profile,
+        icc,
         exif.orientation,
     )?;
 
@@ -99,7 +110,7 @@ fn decode_apng_frames(
     canvas: &mut [u8],
     (canvas_w, canvas_h): (u32, u32),
     max_frames: usize,
-    icc_profile: Option<&[u8]>,
+    icc: IccPair<'_>,
     orientation: u32,
 ) -> Result<(Vec<DecodedFrame>, bool), DecodeError> {
     let mut frames = Vec::new();
@@ -118,11 +129,8 @@ fn decode_apng_frames(
             .frame_control()
             .copied()
             .unwrap_or_else(|| default_frame_control(out_info.width, out_info.height));
-        let (sub_rgba, applied_icc) = subframe_to_rgba8(
-            &raw[..out_info.buffer_size()],
-            out_info.color_type,
-            icc_profile,
-        )?;
+        let (sub_rgba, applied_icc) =
+            subframe_to_rgba8(&raw[..out_info.buffer_size()], out_info.color_type, icc)?;
         has_icc |= applied_icc;
 
         let saved_prev = (fc.dispose_op == DisposeOp::Previous).then(|| canvas.to_vec());
@@ -198,17 +206,17 @@ pub fn compute_apng_delay_ms(delay_num: u16, delay_den: u16) -> u32 {
 fn subframe_to_rgba8(
     raw: &[u8],
     color_type: ColorType,
-    icc_profile: Option<&[u8]>,
+    icc: IccPair<'_>,
 ) -> Result<(Vec<u8>, bool), DecodeError> {
     match color_type {
         ColorType::Rgba => {
             let mut rgba = raw.to_vec();
-            let applied = icc_profile.is_some_and(|icc| apply_icc_rgba8(&mut rgba, icc));
+            let applied = apply_icc_rgba8_to(&mut rgba, icc.src, icc.dst);
             Ok((rgba, applied))
         }
         ColorType::Rgb => {
             let mut rgb = raw.to_vec();
-            let applied = icc_profile.is_some_and(|icc| apply_icc_rgb8(&mut rgb, icc));
+            let applied = apply_icc_rgb8_to(&mut rgb, icc.src, icc.dst);
             let mut rgba = Vec::with_capacity((rgb.len() / 3).saturating_mul(4));
             for px in rgb.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);

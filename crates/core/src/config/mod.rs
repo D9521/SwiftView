@@ -226,10 +226,41 @@ impl Default for ViewConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorManagementMode {
+    #[default]
+    AutoMonitorIcc,
+    SrgbOnly,
+    Disabled,
+}
+
+impl ColorManagementMode {
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::AutoMonitorIcc => Self::SrgbOnly,
+            Self::SrgbOnly => Self::Disabled,
+            Self::Disabled => Self::AutoMonitorIcc,
+        }
+    }
+
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::AutoMonitorIcc => "自動多螢幕 ICC",
+            Self::SrgbOnly => "僅 sRGB",
+            Self::Disabled => "關閉 ICC",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PerformanceConfig {
     pub enable_icc: bool,
+    pub color_management: ColorManagementMode,
+    pub prefer_raw_preview: bool,
     pub enable_hdr: bool,
     pub high_quality_scaling: bool,
     pub auto_rotate_exif: bool,
@@ -243,6 +274,8 @@ impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
             enable_icc: true,
+            color_management: ColorManagementMode::AutoMonitorIcc,
+            prefer_raw_preview: true,
             enable_hdr: false,
             high_quality_scaling: true,
             auto_rotate_exif: true,
@@ -319,6 +352,8 @@ impl AppConfig {
             .clamp(MIN_CACHE_BUDGET_MB, MAX_CACHE_BUDGET_MB);
         self.performance.preload_before = self.performance.preload_before.clamp(0, 6);
         self.performance.preload_after = self.performance.preload_after.clamp(0, 8);
+        self.performance.enable_icc =
+            self.performance.color_management != ColorManagementMode::Disabled;
         self.files.slideshow_interval_ms = self.files.slideshow_interval_ms.clamp(500, 30_000);
         self.files.copy_to_folders.truncate(MAX_COPY_FOLDERS);
         self.files.recent_files.truncate(MAX_RECENT_FILES);

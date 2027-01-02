@@ -83,6 +83,7 @@ pub struct OverlayModel {
     pub show_thumbs: bool,
     pub show_exif: bool,
     pub exif_lines: Vec<String>,
+    pub secondary_exif_lines: Vec<String>,
     pub toast_text: Option<String>,
     pub top_visible: bool,
     pub bottom_visible: bool,
@@ -372,21 +373,18 @@ impl OverlayLayout {
         } else {
             TITLEBAR_H_DIP + 10.0
         };
-        let line_h = 20.0;
-        let box_h = 18.0 + (model.exif_lines.len() as f32) * line_h;
-        let hud_w = (self.width_dip - 28.0).clamp(240.0, 360.0);
-        let hud = RectF::new(14.0, top, hud_w, box_h);
-        p.fill_rounded(hud, 8.0, COLOR_HUD_BG);
-        p.stroke_rounded(hud, 8.0, 1.0, COLOR_PILL_BORDER);
-
-        for (i, line) in model.exif_lines.iter().enumerate() {
-            let r = RectF::new(
-                hud.x + 12.0,
-                hud.y + 9.0 + i as f32 * line_h,
-                hud.w - 24.0,
-                line_h,
-            );
-            p.draw_text(line, r, &fmts.hud_left, COLOR_TEXT);
+        let has_dual = !model.secondary_exif_lines.is_empty();
+        let hud_w = if has_dual {
+            ((self.width_dip - 42.0) * 0.5).clamp(210.0, 340.0)
+        } else {
+            (self.width_dip - 28.0).clamp(240.0, 360.0)
+        };
+        draw_exif_card(p, fmts, 14.0, top, hud_w, &model.exif_lines);
+        if has_dual {
+            let right_x = (self.width_dip - 14.0 - hud_w).max(14.0 + hud_w + 10.0);
+            if right_x + hud_w <= self.width_dip + 1.0 {
+                draw_exif_card(p, fmts, right_x, top, hud_w, &model.secondary_exif_lines);
+            }
         }
     }
 
@@ -401,6 +399,31 @@ impl OverlayLayout {
         p.fill_rounded(r, 15.0, COLOR_HUD_BG);
         p.stroke_rounded(r, 15.0, 1.0, COLOR_ACCENT);
         p.draw_text(msg, r, &fmts.small_center, COLOR_TEXT_HOVER);
+    }
+}
+
+fn draw_exif_card(
+    p: &UiPainter<'_>,
+    fmts: &UiTextFormats,
+    x: f32,
+    y: f32,
+    w: f32,
+    lines: &[String],
+) {
+    let line_h = 20.0;
+    let box_h = 18.0 + (lines.len() as f32) * line_h;
+    let hud = RectF::new(x, y, w, box_h);
+    p.fill_rounded(hud, 8.0, COLOR_HUD_BG);
+    p.stroke_rounded(hud, 8.0, 1.0, COLOR_PILL_BORDER);
+
+    for (i, line) in lines.iter().enumerate() {
+        let r = RectF::new(
+            hud.x + 12.0,
+            hud.y + 9.0 + i as f32 * line_h,
+            hud.w - 24.0,
+            line_h,
+        );
+        p.draw_text(line, r, &fmts.hud_left, COLOR_TEXT);
     }
 }
 
@@ -688,6 +711,7 @@ mod tests {
             show_thumbs: false,
             show_exif: false,
             exif_lines: Vec::new(),
+            secondary_exif_lines: Vec::new(),
             toast_text: None,
             top_visible: true,
             bottom_visible: true,

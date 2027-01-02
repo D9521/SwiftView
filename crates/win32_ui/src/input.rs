@@ -395,7 +395,11 @@ fn dispatch_ctrl_key(app: &mut AppController, hwnd: HWND, vk: u16, shift: bool, 
         }
         k if k == b'V' as u16 => app.handle_menu_command(MenuCommand::PasteImage),
         k if k == b'A' as u16 => app.handle_menu_command(MenuCommand::ToggleAlwaysOnTop),
-        k if k == b'E' as u16 => app.handle_menu_command(MenuCommand::OpenExternal),
+        k if k == b'E' as u16 => app.handle_menu_command(if shift {
+            MenuCommand::CopyExifInfo
+        } else {
+            MenuCommand::OpenExternal
+        }),
         k if k == b'R' as u16 => app.jump_random_page(),
         k if k == VK_NEXT.0 => app.jump_pages_by(100),
         k if k == VK_PRIOR.0 => app.jump_pages_by(-100),
@@ -430,6 +434,8 @@ fn dispatch_alt_key(app: &mut AppController, vk: u16) -> bool {
         k if k == b'H' as u16 => app.handle_menu_command(MenuCommand::ToggleHdr),
         k if k == b'W' as u16 => app.handle_menu_command(MenuCommand::ToggleSlideshow),
         k if k == b'B' as u16 => app.handle_menu_command(MenuCommand::ToggleBookmark),
+        k if k == b'I' as u16 => app.handle_menu_command(MenuCommand::CycleColorMode),
+        k if k == b'D' as u16 => app.handle_menu_command(MenuCommand::ToggleRawPreview),
         _ => return false,
     }
     true
@@ -574,6 +580,7 @@ mod tests {
             show_thumbs: true,
             show_exif: false,
             exif_lines: Vec::new(),
+            secondary_exif_lines: Vec::new(),
             toast_text: None,
             top_visible: true,
             bottom_visible: true,

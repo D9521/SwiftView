@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::io::Cursor;
-
 use moxcms::{ColorProfile, Layout, TransformOptions};
 use thiserror::Error;
+
+pub use super::metadata::{ExifSummary, parse_exif};
 
 /// Upper safety bound for decoded dimensions (128 megapixels = 512 MiB in BGRA8).
 pub const MAX_DECODE_PIXELS: u64 = 128_000_000;
@@ -60,52 +60,6 @@ impl DecodedFrame {
     #[must_use]
     pub fn byte_size(&self) -> usize {
         self.pixels.len()
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ExifSummary {
-    pub orientation: u32,
-    pub camera_make: Option<String>,
-    pub camera_model: Option<String>,
-    pub exposure_time: Option<String>,
-    pub f_number: Option<String>,
-    pub iso: Option<String>,
-    pub focal_length: Option<String>,
-    pub date_time: Option<String>,
-}
-
-impl ExifSummary {
-    #[must_use]
-    pub fn display_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if let Some(model) = &self.camera_model {
-            let label = match &self.camera_make {
-                Some(make) if !model.starts_with(make.as_str()) => format!("{make} {model}"),
-                _ => model.clone(),
-            };
-            lines.push(format!("Camera: {label}"));
-        }
-        let mut shot_parts = Vec::new();
-        if let Some(f) = &self.focal_length {
-            shot_parts.push(f.clone());
-        }
-        if let Some(ap) = &self.f_number {
-            shot_parts.push(ap.clone());
-        }
-        if let Some(exp) = &self.exposure_time {
-            shot_parts.push(exp.clone());
-        }
-        if let Some(iso) = &self.iso {
-            shot_parts.push(format!("ISO {iso}"));
-        }
-        if !shot_parts.is_empty() {
-            lines.push(format!("Shot: {}", shot_parts.join("  ")));
-        }
-        if let Some(dt) = &self.date_time {
-            lines.push(format!("Date: {dt}"));
-        }
-        lines
     }
 }
 
@@ -170,58 +124,29 @@ pub fn validate_dimensions(width: u32, height: u32) -> Result<usize, DecodeError
     usize::try_from(pixels).map_err(|_| DecodeError::DimensionsTooLarge { width, height })
 }
 
-#[must_use]
-pub fn parse_exif(bytes: &[u8]) -> ExifSummary {
-    let mut cursor = Cursor::new(bytes);
-    let Ok(exif) = exif::Reader::new().read_from_container(&mut cursor) else {
-        return ExifSummary {
-            orientation: 1,
-            ..ExifSummary::default()
-        };
-    };
-
-    let orientation = exif
-        .get_field(exif::Tag::Orientation, exif::In::PRIMARY)
-        .and_then(|f| f.value.get_uint(0))
-        .unwrap_or(1);
-
-    let field_str = |tag: exif::Tag| -> Option<String> {
-        let val = exif
-            .get_field(tag, exif::In::PRIMARY)?
-            .display_value()
-            .with_unit(&exif)
-            .to_string();
-        let trimmed = val.trim().trim_matches('"').trim().to_owned();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
-    };
-
-    ExifSummary {
-        orientation,
-        camera_make: field_str(exif::Tag::Make),
-        camera_model: field_str(exif::Tag::Model),
-        exposure_time: field_str(exif::Tag::ExposureTime),
-        f_number: field_str(exif::Tag::FNumber),
-        iso: field_str(exif::Tag::PhotographicSensitivity),
-        focal_length: field_str(exif::Tag::FocalLength),
-        date_time: field_str(exif::Tag::DateTimeOriginal)
-            .or_else(|| field_str(exif::Tag::DateTime)),
-    }
-}
-
-/// Applies embedded ICC profile conversion to sRGB on an RGBA8 buffer if valid.
-/// Returns `true` when an ICC transform was actually applied.
-pub fn apply_icc_rgba8(rgba: &mut [u8], icc_bytes: &[u8]) -> bool {
-    if icc_bytes.is_empty() || rgba.is_empty() || !rgba.len().is_multiple_of(4) {
+/// Applies ICC color conversion on an RGBA8 buffer from `src_icc` (or sRGB when absent)
+/// to `dst_icc` (or sRGB when absent). Returns `true` when an ICC transform was actually applied.
+pub fn apply_icc_rgba8_to(rgba: &mut [u8], src_icc: Option<&[u8]>, dst_icc: Option<&[u8]>) -> bool {
+    if rgba.is_empty() || !rgba.len().is_multiple_of(4) {
         return false;
     }
-    let Ok(src_profile) = ColorProfile::new_from_slice(icc_bytes) else {
+    let has_src = src_icc.is_some_and(|b| !b.is_empty());
+    let has_dst = dst_icc.is_some_and(|b| !b.is_empty());
+    if !has_src && !has_dst {
         return false;
+    }
+    let src_profile = match src_icc.filter(|b| !b.is_empty()) {
+        Some(bytes) => match ColorProfile::new_from_slice(bytes) {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
+        None => ColorProfile::new_srgb(),
     };
-    let dst_profile = ColorProfile::new_srgb();
+    let dst_profile = dst_icc
+        .filter(|b| !b.is_empty())
+        .and_then(|bytes| ColorProfile::new_from_slice(bytes).ok())
+        .unwrap_or_else(ColorProfile::new_srgb);
+
     let Ok(transform) = src_profile.create_transform_8bit(
         Layout::Rgba,
         &dst_profile,
@@ -239,15 +164,29 @@ pub fn apply_icc_rgba8(rgba: &mut [u8], icc_bytes: &[u8]) -> bool {
     true
 }
 
-/// Applies embedded ICC profile to an opaque RGB8 buffer in-place via a scratch buffer.
-pub fn apply_icc_rgb8(rgb: &mut [u8], icc_bytes: &[u8]) -> bool {
-    if icc_bytes.is_empty() || rgb.is_empty() || !rgb.len().is_multiple_of(3) {
+/// Applies ICC color conversion on an RGB8 buffer from `src_icc` (or sRGB when absent)
+/// to `dst_icc` (or sRGB when absent). Returns `true` when an ICC transform was actually applied.
+pub fn apply_icc_rgb8_to(rgb: &mut [u8], src_icc: Option<&[u8]>, dst_icc: Option<&[u8]>) -> bool {
+    if rgb.is_empty() || !rgb.len().is_multiple_of(3) {
         return false;
     }
-    let Ok(src_profile) = ColorProfile::new_from_slice(icc_bytes) else {
+    let has_src = src_icc.is_some_and(|b| !b.is_empty());
+    let has_dst = dst_icc.is_some_and(|b| !b.is_empty());
+    if !has_src && !has_dst {
         return false;
+    }
+    let src_profile = match src_icc.filter(|b| !b.is_empty()) {
+        Some(bytes) => match ColorProfile::new_from_slice(bytes) {
+            Ok(p) => p,
+            Err(_) => return false,
+        },
+        None => ColorProfile::new_srgb(),
     };
-    let dst_profile = ColorProfile::new_srgb();
+    let dst_profile = dst_icc
+        .filter(|b| !b.is_empty())
+        .and_then(|bytes| ColorProfile::new_from_slice(bytes).ok())
+        .unwrap_or_else(ColorProfile::new_srgb);
+
     let Ok(transform) = src_profile.create_transform_8bit(
         Layout::Rgb,
         &dst_profile,
@@ -263,6 +202,16 @@ pub fn apply_icc_rgb8(rgb: &mut [u8], icc_bytes: &[u8]) -> bool {
     }
     rgb.copy_from_slice(&out);
     true
+}
+
+/// Applies embedded ICC profile conversion to sRGB on an RGBA8 buffer if valid.
+pub fn apply_icc_rgba8(rgba: &mut [u8], icc_bytes: &[u8]) -> bool {
+    apply_icc_rgba8_to(rgba, Some(icc_bytes), None)
+}
+
+/// Applies embedded ICC profile to an opaque RGB8 buffer in-place via a scratch buffer.
+pub fn apply_icc_rgb8(rgb: &mut [u8], icc_bytes: &[u8]) -> bool {
+    apply_icc_rgb8_to(rgb, Some(icc_bytes), None)
 }
 
 /// Returns `true` if any pixel in `pixels` has an alpha channel strictly below fully opaque.

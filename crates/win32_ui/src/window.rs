@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSW,
-    WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSW, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{PCWSTR, Result as WinResult, w};
 
@@ -317,6 +317,10 @@ unsafe extern "system" fn main_wnd_proc(
         WM_PAINT => handle_paint_msg(hwnd),
         WM_SIZE => handle_size_msg(hwnd, wparam, lparam),
         WM_DPICHANGED => handle_dpi_changed_msg(hwnd, wparam, lparam),
+        WM_WINDOWPOSCHANGED => {
+            with_app(AppController::refresh_monitor_icc_if_changed);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_APP_DECODE_READY => {
             with_app(AppController::on_decode_ready);
             LRESULT(0)
@@ -451,6 +455,7 @@ fn handle_dpi_changed_msg(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT
     with_app(|app| {
         let (w, h) = crate::graphics::client_size_px_raw(hwnd);
         app.sync_surface_size(w, h, new_dpi);
+        app.refresh_monitor_icc_if_changed();
         app.invalidate();
     });
     LRESULT(0)

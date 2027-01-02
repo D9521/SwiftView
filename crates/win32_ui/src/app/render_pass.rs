@@ -1,6 +1,7 @@
 //! Direct2D frame rendering pass (single/double/strip modes), device-loss recovery,
 //! overlay model construction, and EXIF HUD lines.
 
+use swiftview_core::config::ColorManagementMode;
 use swiftview_core::decoder::{DecodeOptions, DecodedImage};
 use swiftview_core::viewport::{ContentRect, FlipState, Rotation, ViewMode, compute_spread};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -375,10 +376,19 @@ impl AppController {
     }
 
     pub(super) fn decode_options(&self) -> DecodeOptions {
+        let mode = self.config.performance.color_management;
+        let enable_icc = mode != ColorManagementMode::Disabled;
+        let monitor_icc = if mode == ColorManagementMode::AutoMonitorIcc {
+            self.monitor_icc.active_profile()
+        } else {
+            None
+        };
         DecodeOptions {
-            enable_icc: self.config.performance.enable_icc,
+            enable_icc,
             request_hdr: self.hdr_active,
             auto_rotate_exif: self.config.performance.auto_rotate_exif,
+            monitor_icc,
+            prefer_raw_preview: self.config.performance.prefer_raw_preview,
         }
     }
 
@@ -395,7 +405,7 @@ impl AppController {
         let total = self.source.as_ref().map_or(0, |s| s.len());
         let multipage_info = self.current_multipage_info();
         let title_text = self.build_title_text(total, multipage_info);
-        let exif_lines = self.build_exif_lines();
+        let (exif_lines, secondary_exif_lines) = self.build_exif_hud_lines(self.show_exif);
 
         let top_visible = self.config.view.pin_top_bar
             || self.source.is_none()
@@ -439,6 +449,7 @@ impl AppController {
             show_thumbs: self.show_thumbs,
             show_exif: self.show_exif,
             exif_lines,
+            secondary_exif_lines,
             toast_text: self.toast_text.clone(),
             top_visible,
             bottom_visible,
@@ -491,22 +502,50 @@ impl AppController {
         )
     }
 
-    fn build_exif_lines(&mut self) -> Vec<String> {
-        if !self.show_exif {
-            return Vec::new();
+    pub(super) fn build_exif_hud_lines(&mut self, force_build: bool) -> (Vec<String>, Vec<String>) {
+        if !force_build {
+            return (Vec::new(), Vec::new());
         }
-        let Some(src) = &self.source else {
-            return Vec::new();
+        let Some(total) = self.source.as_ref().map(|s| s.len()) else {
+            return (Vec::new(), Vec::new());
         };
-        let Some(entry) = src.entries().get(self.current_index) else {
+        if self.view_mode.is_double()
+            && let Some(spread) = compute_spread(self.view_mode, self.current_index, total, |i| {
+                self.page_dims.get(&i).copied()
+            })
+            && let Some(right_idx) = spread.right
+        {
+            let mut left = self.build_single_page_exif_lines(spread.left);
+            let mut right = self.build_single_page_exif_lines(right_idx);
+            if !left.is_empty() {
+                left.insert(0, format!("【左頁 #{}】", spread.left + 1));
+            }
+            if !right.is_empty() {
+                right.insert(0, format!("【右頁 #{}】", right_idx + 1));
+            }
+            return (left, right);
+        }
+        (
+            self.build_single_page_exif_lines(self.current_index),
+            Vec::new(),
+        )
+    }
+
+    fn build_single_page_exif_lines(&mut self, page_idx: usize) -> Vec<String> {
+        let Some((name, byte_size)) = self
+            .source
+            .as_ref()
+            .and_then(|s| s.entries().get(page_idx))
+            .map(|e| (e.display_name.clone(), e.byte_size))
+        else {
             return Vec::new();
         };
         let mut lines = vec![
-            format!("檔案：{}", entry.display_name),
-            format!("大小：{:.1} KB", entry.byte_size as f64 / 1024.0),
+            format!("檔案：{name}"),
+            format!("大小：{:.1} KB", byte_size as f64 / 1024.0),
         ];
-        if let Some(img) = self.page_cache.get(self.source_id, self.current_index) {
-            let active_idx = self.active_frame_index(self.current_index, &img);
+        if let Some(img) = self.page_cache.get(self.source_id, page_idx) {
+            let active_idx = self.active_frame_index(page_idx, &img);
             let (fw, fh) = img
                 .frames
                 .get(active_idx)
@@ -524,19 +563,16 @@ impl AppController {
             } else if img.is_animated() {
                 lines.push(format!("動畫影格：{} 幀", img.frames.len()));
             }
+            let icc_label = match self.config.performance.color_management {
+                ColorManagementMode::Disabled => "停用",
+                ColorManagementMode::SrgbOnly if img.has_icc => "sRGB 已套用",
+                ColorManagementMode::AutoMonitorIcc if img.has_icc => "多螢幕 ICC",
+                _ => "無內嵌",
+            };
             lines.push(format!(
-                "解碼器：{}  |  ICC：{}  |  輸出：{}",
+                "解碼：{}  |  ICC：{icc_label}  |  {}",
                 img.decoder_name,
-                if img.has_icc {
-                    "已套用"
-                } else {
-                    "無/停用"
-                },
-                if self.hdr_active {
-                    "HDR (RGBA16F)"
-                } else {
-                    "SDR (BGRA8)"
-                }
+                if self.hdr_active { "HDR" } else { "SDR" }
             ));
             lines.extend(img.exif.display_lines());
         }

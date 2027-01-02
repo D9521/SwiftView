@@ -25,6 +25,7 @@ cognitive_complexity = "warn"
 too_many_lines = "warn"
 
 [workspace.dependencies]
+bcndecode = "0.2.0"
 crossbeam-channel = "0.5.17"
 gif = "0.14.2"
 jxl-oxide = "0.12.6"
@@ -33,6 +34,7 @@ libloading = "0.9.1"
 libwebp-sys2 = { version = "0.2.0", features = ["demux", "static"] }
 moxcms = "0.9.3"
 png = "0.18.1"
+resvg = { version = "0.51.0", default-features = false, features = ["svgz"] }
 serde = { version = "1.0.230", features = ["derive"] }
 sevenz-rust2 = "0.30.0"
 thiserror = "2.0.27"

@@ -29,6 +29,7 @@ pub enum SubmenuKind {
     Jump,
     Rotate,
     Zoom,
+    ExifColor,
     PhotoFolders,
     Wallpaper,
 }
@@ -62,6 +63,8 @@ pub struct ContextMenuContext {
     pub has_image: bool,
     pub has_fs_file: bool,
     pub has_copy_folder: bool,
+    pub has_gps: bool,
+    pub prefer_raw_preview: bool,
     pub view_mode: ViewMode,
     pub cover_alone: bool,
     pub stretch_small_images: bool,
@@ -695,6 +698,7 @@ fn build_main_view_rows(ctx: ContextMenuContext) -> Vec<MenuRow> {
             ctx.has_image,
             ctx.show_exif,
         ),
+        sub_row("EXIF / GPS / 色彩管理", "Alt+I", SubmenuKind::ExifColor),
     ]
 }
 
@@ -761,9 +765,44 @@ fn build_submenu_rows(kind: SubmenuKind, ctx: ContextMenuContext) -> Vec<MenuRow
         SubmenuKind::Jump => build_jump_submenu(ctx),
         SubmenuKind::Rotate => build_rotate_submenu(ctx),
         SubmenuKind::Zoom => build_zoom_submenu(ctx),
+        SubmenuKind::ExifColor => build_exif_color_submenu(ctx),
         SubmenuKind::PhotoFolders => build_photo_folders_submenu(ctx),
         SubmenuKind::Wallpaper => build_wallpaper_submenu(ctx),
     }
+}
+
+fn build_exif_color_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
+    vec![
+        action_row(
+            "複製 EXIF / 檔案資訊",
+            "Ctrl+Shift+E",
+            MenuCommand::CopyExifInfo,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "在 Google Maps 開啟 GPS",
+            "",
+            MenuCommand::OpenGpsInMaps,
+            ctx.has_gps,
+            false,
+        ),
+        MenuRow::Separator,
+        action_row(
+            "切換多螢幕 ICC 色彩模式",
+            "Alt+I",
+            MenuCommand::CycleColorMode,
+            true,
+            false,
+        ),
+        action_row(
+            "RAW 內嵌預覽極速開啟",
+            "Alt+D",
+            MenuCommand::ToggleRawPreview,
+            true,
+            ctx.prefer_raw_preview,
+        ),
+    ]
 }
 
 fn build_photo_folders_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
@@ -1047,6 +1086,8 @@ mod tests {
             has_image: true,
             has_fs_file: true,
             has_copy_folder: true,
+            has_gps: false,
+            prefer_raw_preview: true,
             view_mode: ViewMode::Single,
             cover_alone: true,
             stretch_small_images: false,

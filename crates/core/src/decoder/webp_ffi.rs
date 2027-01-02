@@ -11,8 +11,8 @@ use libwebp_sys::{
 
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
-    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgba8, detect_has_alpha,
-    rgba8_to_bgra8_premul, validate_dimensions,
+    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgba8_to,
+    detect_has_alpha, rgba8_to_bgra8_premul, validate_dimensions,
 };
 
 struct AnimDecoderGuard(*mut WebPAnimDecoder);
@@ -29,6 +29,7 @@ impl Drop for AnimDecoderGuard {
 pub fn decode_webp(
     bytes: &[u8],
     enable_icc: bool,
+    monitor_icc: Option<&[u8]>,
     exif: ExifSummary,
 ) -> Result<DecodedImage, DecodeError> {
     if bytes.is_empty() {
@@ -42,8 +43,13 @@ pub fn decode_webp(
         None
     };
 
-    let (frames, icc_applied) =
-        decode_webp_frames(dec.0, &info, frame_bytes, icc.as_deref(), &exif);
+    let (frames, icc_applied) = decode_webp_frames(
+        dec.0,
+        &info,
+        frame_bytes,
+        (icc.as_deref(), monitor_icc),
+        &exif,
+    );
     if frames.is_empty() {
         return Err(DecodeError::WebpFailed("no frames decoded".to_owned()));
     }
@@ -107,7 +113,7 @@ fn decode_webp_frames(
     dec: *mut WebPAnimDecoder,
     info: &WebPAnimInfo,
     frame_bytes: usize,
-    icc: Option<&[u8]>,
+    icc_pair: (Option<&[u8]>, Option<&[u8]>),
     exif: &ExifSummary,
 ) -> (Vec<DecodedFrame>, bool) {
     let mut frames = Vec::new();
@@ -130,8 +136,8 @@ fn decode_webp_frames(
         // SAFETY: libwebp guarantees `buf_ptr` points to `canvas_width * canvas_height * 4` bytes.
         let mut pixels = unsafe { std::slice::from_raw_parts(buf_ptr, frame_bytes) }.to_vec();
 
-        if let Some(icc_data) = icc
-            && let Some(converted) = apply_icc_to_bgra_premul(&pixels, icc_data)
+        if (icc_pair.0.is_some() || icc_pair.1.is_some())
+            && let Some(converted) = apply_icc_to_bgra_premul(&pixels, icc_pair.0, icc_pair.1)
         {
             pixels = converted;
             icc_applied = true;
@@ -188,7 +194,11 @@ fn extract_webp_icc(dec: *mut WebPAnimDecoder) -> Option<Vec<u8>> {
     Some(data)
 }
 
-fn apply_icc_to_bgra_premul(bgra: &[u8], icc_bytes: &[u8]) -> Option<Vec<u8>> {
+fn apply_icc_to_bgra_premul(
+    bgra: &[u8],
+    src_icc: Option<&[u8]>,
+    dst_icc: Option<&[u8]>,
+) -> Option<Vec<u8>> {
     let mut rgba = vec![0u8; bgra.len()];
     for (src, dst) in bgra
         .as_chunks::<4>()
@@ -212,7 +222,7 @@ fn apply_icc_to_bgra_premul(bgra: &[u8], icc_bytes: &[u8]) -> Option<Vec<u8>> {
             dst[3] = a;
         }
     }
-    if !apply_icc_rgba8(&mut rgba, icc_bytes) {
+    if !apply_icc_rgba8_to(&mut rgba, src_icc, dst_icc) {
         return None;
     }
     Some(rgba8_to_bgra8_premul(&rgba))

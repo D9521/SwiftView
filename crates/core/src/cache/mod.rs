@@ -365,7 +365,7 @@ impl PreloadPool {
             if cache.contains(source_id, idx) {
                 continue;
             }
-            let _queued = self.enqueue(source_id, Arc::clone(source), idx, options);
+            let _queued = self.enqueue(source_id, Arc::clone(source), idx, options.clone());
         }
     }
 
@@ -470,7 +470,7 @@ fn decode_job(
         .read_bytes(job.index)
         .map_err(|e| e.to_string())?;
     let decoded = decoder
-        .decode(&raw, ext, job.options, wic)
+        .decode(&raw, ext, job.options.clone(), wic)
         .map_err(|e: DecodeError| e.to_string())?;
     Ok(Arc::new(decoded))
 }

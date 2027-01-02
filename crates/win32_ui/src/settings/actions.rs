@@ -1,7 +1,7 @@
 //! Click handlers and `AppConfig` mutations for the `F5` Settings window.
 
 use swiftview_core::bookmarks::import_honeyview_bookmarks_from_file;
-use swiftview_core::config::{AppConfig, PhotoFolderAction};
+use swiftview_core::config::{AppConfig, ColorManagementMode, PhotoFolderAction};
 use windows::Win32::Foundation::HWND;
 
 use super::SettingsAction;
@@ -111,7 +111,22 @@ fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
 
 fn apply_perf_mouse_misc_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
     match id {
-        ControlId::ToggleIcc => cfg.performance.enable_icc = !cfg.performance.enable_icc,
+        ControlId::ToggleIcc => {
+            let next = !cfg.performance.enable_icc;
+            cfg.performance.enable_icc = next;
+            cfg.performance.color_management = if next {
+                ColorManagementMode::AutoMonitorIcc
+            } else {
+                ColorManagementMode::Disabled
+            };
+        }
+        ControlId::ColorMode(mode) => {
+            cfg.performance.color_management = mode;
+            cfg.performance.enable_icc = mode != ColorManagementMode::Disabled;
+        }
+        ControlId::ToggleRawPreview => {
+            cfg.performance.prefer_raw_preview = !cfg.performance.prefer_raw_preview;
+        }
         ControlId::ToggleHdr => cfg.performance.enable_hdr = !cfg.performance.enable_hdr,
         ControlId::ToggleHqScale => {
             cfg.performance.high_quality_scaling = !cfg.performance.high_quality_scaling

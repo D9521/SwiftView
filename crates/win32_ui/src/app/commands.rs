@@ -38,10 +38,13 @@ impl AppController {
             .current_bookmark_key()
             .as_deref()
             .is_some_and(|k| self.config.is_bookmarked(k));
+        let has_gps = self.current_has_gps();
         let ctx = ContextMenuContext {
             has_image: self.source.is_some(),
             has_fs_file: has_fs,
             has_copy_folder: self.config.has_any_photo_folder(),
+            has_gps,
+            prefer_raw_preview: self.config.performance.prefer_raw_preview,
             view_mode: self.view_mode,
             cover_alone: self.config.view.double_page_cover_alone,
             stretch_small_images: self.config.view.stretch_small_images,
@@ -297,6 +300,10 @@ impl AppController {
             | MenuCommand::ToggleBookmark
             | MenuCommand::ToggleAlwaysOnTop
             | MenuCommand::ToggleCheckerboard
+            | MenuCommand::CopyExifInfo
+            | MenuCommand::OpenGpsInMaps
+            | MenuCommand::CycleColorMode
+            | MenuCommand::ToggleRawPreview
             | MenuCommand::ToggleSlideshow => self.handle_transform_toggle_cmd(cmd),
             _ => self.handle_file_clipboard_cmd(cmd),
         }
@@ -428,6 +435,10 @@ impl AppController {
                 });
             }
             MenuCommand::ToggleSlideshow => self.toggle_slideshow(),
+            MenuCommand::CopyExifInfo => self.copy_exif_to_clipboard(),
+            MenuCommand::OpenGpsInMaps => self.open_current_gps_in_maps(),
+            MenuCommand::CycleColorMode => self.cycle_color_management_mode(),
+            MenuCommand::ToggleRawPreview => self.toggle_raw_preview_mode(),
             _ => {}
         }
     }

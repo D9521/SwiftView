@@ -16,8 +16,8 @@
 //!   - Total horizontal occupancy = `18 + 90 + 16 + 104 + 18 = 246.0 dip << 820.0 dip`.
 
 use swiftview_core::config::{
-    AppConfig, DefaultViewPreset, DefaultZoomPreset, DoubleClickAction, EdgeTurnDebounce,
-    MiddleClickAction, PillScale, SortOrder, WheelBehavior,
+    AppConfig, ColorManagementMode, DefaultViewPreset, DefaultZoomPreset, DoubleClickAction,
+    EdgeTurnDebounce, MiddleClickAction, PillScale, SortOrder, WheelBehavior,
 };
 
 use super::tabs;
@@ -81,6 +81,8 @@ pub enum ControlId {
     // Tab 2: Image Processing & View
     ToggleAutoRotate,
     ToggleIcc,
+    ColorMode(ColorManagementMode),
+    ToggleRawPreview,
     ToggleHdr,
     ToggleHqScale,
     ToggleStretchSmall,

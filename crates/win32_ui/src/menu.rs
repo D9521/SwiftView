@@ -68,6 +68,10 @@ pub enum MenuCommand {
     ToggleBookmark = 1310,
     ToggleAlwaysOnTop = 1311,
     ToggleCheckerboard = 1312,
+    CopyExifInfo = 1313,
+    OpenGpsInMaps = 1314,
+    CycleColorMode = 1315,
+    ToggleRawPreview = 1316,
     RevealInExplorer = 1401,
     CopyPath = 1402,
     CopyImage = 1404,
@@ -126,7 +130,7 @@ pub fn pick_open_file(owner: HWND) -> Option<PathBuf> {
         unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()? };
     let filter_name = w!("支援的圖片與壓縮檔");
     let filter_spec = w!(
-        "*.png;*.jpg;*.jpeg;*.webp;*.jxl;*.gif;*.avif;*.heic;*.heif;*.bmp;*.tif;*.tiff;*.ico;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.zip;*.cbz;*.7z;*.cb7;*.rar;*.cbr"
+        "*.png;*.jpg;*.jpeg;*.webp;*.jxl;*.gif;*.avif;*.heic;*.heif;*.bmp;*.tif;*.tiff;*.ico;*.qoi;*.tga;*.dds;*.psd;*.psb;*.svg;*.svgz;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.orf;*.raf;*.rw2;*.pef;*.srw;*.zip;*.cbz;*.7z;*.cb7;*.rar;*.cbr"
     );
     let all_name = w!("所有檔案 (*.*)");
     let all_spec = w!("*.*");
@@ -734,6 +738,10 @@ fn decode_image_file_cmd(id: u32) -> Option<MenuCommand> {
         1310 => MenuCommand::ToggleBookmark,
         1311 => MenuCommand::ToggleAlwaysOnTop,
         1312 => MenuCommand::ToggleCheckerboard,
+        1313 => MenuCommand::CopyExifInfo,
+        1314 => MenuCommand::OpenGpsInMaps,
+        1315 => MenuCommand::CycleColorMode,
+        1316 => MenuCommand::ToggleRawPreview,
         1401 => MenuCommand::RevealInExplorer,
         1402 => MenuCommand::CopyPath,
         1404 => MenuCommand::CopyImage,

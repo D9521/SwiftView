@@ -228,7 +228,7 @@ fn multi_format_decoders_succeed_on_valid_images() {
 
     let png_bytes = make_png_bytes(12, 10, [200, 100, 50, 255]).unwrap();
     let png_img = decoder
-        .decode(&png_bytes, Some("png"), opts, Some(&wic))
+        .decode(&png_bytes, Some("png"), opts.clone(), Some(&wic))
         .unwrap();
     assert_eq!((png_img.width(), png_img.height()), (12, 10));
     assert_eq!(png_img.decoder_name, "png (Rust)");
@@ -239,21 +239,21 @@ fn multi_format_decoders_succeed_on_valid_images() {
 
     let bmp_bytes = make_bmp_bytes(16, 8, [40, 80, 120]);
     let bmp_img = decoder
-        .decode(&bmp_bytes, Some("bmp"), opts, Some(&wic))
+        .decode(&bmp_bytes, Some("bmp"), opts.clone(), Some(&wic))
         .unwrap();
     assert_eq!((bmp_img.width(), bmp_img.height()), (16, 8));
     assert_eq!(bmp_img.decoder_name, "WIC");
 
     let gif_bytes = make_animated_gif_bytes().unwrap();
     let gif_img = decoder
-        .decode(&gif_bytes, Some("gif"), opts, Some(&wic))
+        .decode(&gif_bytes, Some("gif"), opts.clone(), Some(&wic))
         .unwrap();
     assert!(gif_img.is_animated());
     assert_eq!(gif_img.frames.len(), 2);
     assert_eq!(gif_img.decoder_name, "gif (Rust)");
 
     let webp_img = decoder
-        .decode(MIN_WEBP_1X1, Some("webp"), opts, Some(&wic))
+        .decode(MIN_WEBP_1X1, Some("webp"), opts.clone(), Some(&wic))
         .unwrap();
     assert_eq!((webp_img.width(), webp_img.height()), (1, 1));
     assert_eq!(webp_img.decoder_name, "libwebp (C FFI)");
@@ -271,20 +271,29 @@ fn corrupt_images_and_missing_rar_dll_degrade_gracefully() {
     let wic = WicContext::new_mta().unwrap();
     let opts = DecodeOptions::default();
 
-    assert!(decoder.decode(&[], Some("png"), opts, Some(&wic)).is_err());
+    assert!(
+        decoder
+            .decode(&[], Some("png"), opts.clone(), Some(&wic))
+            .is_err()
+    );
     assert!(
         decoder
             .decode(
                 b"\x89PNG\r\n\x1a\ncorrupt_garbage",
                 Some("png"),
-                opts,
+                opts.clone(),
                 Some(&wic)
             )
             .is_err()
     );
     assert!(
         decoder
-            .decode(b"\xFF\xD8\xFFtruncated_jpeg", Some("jpg"), opts, Some(&wic))
+            .decode(
+                b"\xFF\xD8\xFFtruncated_jpeg",
+                Some("jpg"),
+                opts.clone(),
+                Some(&wic)
+            )
             .is_err()
     );
     assert!(
@@ -556,7 +565,7 @@ fn preload_pool_generation_cancels_stale_jobs() {
     let opts = DecodeOptions::default();
 
     for i in 0..20 {
-        let _queued = pool.enqueue(1, Arc::clone(&arc_src), i, opts);
+        let _queued = pool.enqueue(1, Arc::clone(&arc_src), i, opts.clone());
     }
     let gen2 = pool.advance_generation();
     assert_eq!(gen2, 2);
@@ -746,20 +755,20 @@ fn alpha_detection_distinguishes_opaque_and_transparent_images() {
 
     let opaque_png = make_png_bytes(8, 8, [100, 150, 200, 255]).unwrap();
     let opaque_img = decoder
-        .decode(&opaque_png, Some("png"), opts, Some(&wic))
+        .decode(&opaque_png, Some("png"), opts.clone(), Some(&wic))
         .unwrap();
     assert!(!opaque_img.has_alpha());
     assert!(!opaque_img.primary_frame().unwrap().has_alpha);
 
     let semi_png = make_png_bytes(8, 8, [100, 150, 200, 128]).unwrap();
     let semi_img = decoder
-        .decode(&semi_png, Some("png"), opts, Some(&wic))
+        .decode(&semi_png, Some("png"), opts.clone(), Some(&wic))
         .unwrap();
     assert!(semi_img.has_alpha());
     assert!(semi_img.primary_frame().unwrap().has_alpha);
 
     let jpg_img = decoder
-        .decode(MIN_JPEG_1X1, Some("jpg"), opts, Some(&wic))
+        .decode(MIN_JPEG_1X1, Some("jpg"), opts.clone(), Some(&wic))
         .unwrap();
     assert!(!jpg_img.has_alpha());
 
@@ -858,7 +867,7 @@ fn apng_decodes_and_composites_subframes_dispose_blend_and_delays() {
         let apng = make_test_apng_bytes(sep_def).unwrap();
         assert!(swiftview_core::decoder::apng::has_apng_actl(&apng));
         let img = decoder
-            .decode(&apng, Some("png"), opts, Some(&wic))
+            .decode(&apng, Some("png"), opts.clone(), Some(&wic))
             .unwrap();
         assert_apng_composite_frames(&img);
     }
@@ -951,4 +960,36 @@ fn multipage_tiff_decodes_all_pages_without_animation_autoplay() {
     assert_eq!(&img.frames[0].pixels[0..4], &[20, 10, 240, 255]);
     assert_eq!(&img.frames[1].pixels[0..4], &[30, 220, 10, 255]);
     assert_eq!(&img.frames[2].pixels[0..4], &[250, 25, 15, 255]);
+}
+
+#[test]
+fn pro_formats_dispatch_via_hybrid_decoder_and_raw_preview_fast_path() {
+    let decoder = HybridDecoder;
+    let opts = DecodeOptions::default();
+
+    // QOI via HybridDecoder magic detection (no ext hint needed)
+    let mut qoi = Vec::new();
+    qoi.extend_from_slice(b"qoif");
+    qoi.extend_from_slice(&1u32.to_be_bytes());
+    qoi.extend_from_slice(&1u32.to_be_bytes());
+    qoi.extend_from_slice(&[4, 0, 0xFF, 10, 20, 30, 255, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let qoi_img = decoder.decode(&qoi, None, opts.clone(), None).unwrap();
+    assert_eq!(qoi_img.decoder_name, "qoi (Rust)");
+    assert_eq!(&qoi_img.frames[0].pixels[0..4], &[30, 20, 10, 255]);
+
+    // SVG via HybridDecoder magic detection
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#00ff00"/></svg>"##;
+    let svg_img = decoder.decode(svg, None, opts.clone(), None).unwrap();
+    assert_eq!(svg_img.decoder_name, "resvg (Rust)");
+    assert!(svg_img.width() >= 64);
+
+    // Synthetic Fujifilm RAF containing embedded JPEG preview -> fast-open via zune-jpeg
+    let mut raf = vec![0u8; 128 + MIN_JPEG_1X1.len()];
+    raf[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+    raf[84..88].copy_from_slice(&128u32.to_be_bytes());
+    raf[88..92].copy_from_slice(&(MIN_JPEG_1X1.len() as u32).to_be_bytes());
+    raf[128..].copy_from_slice(MIN_JPEG_1X1);
+    let raw_img = decoder.decode(&raf, Some("raf"), opts, None).unwrap();
+    assert_eq!(raw_img.decoder_name, "RAW 內嵌預覽 (zune-jpeg)");
+    assert_eq!((raw_img.width(), raw_img.height()), (1, 1));
 }

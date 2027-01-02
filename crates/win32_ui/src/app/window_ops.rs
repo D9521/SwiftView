@@ -153,8 +153,8 @@ impl AppController {
             };
         }
         self.apply_strip_gap_and_preserve_scroll();
+        self.invalidate_decoded_caches_and_reload();
         self.mark_config_dirty();
-        self.invalidate();
     }
 
     pub fn handle_settings_click(&mut self, x_px: f32, y_px: f32) -> Option<HWND> {

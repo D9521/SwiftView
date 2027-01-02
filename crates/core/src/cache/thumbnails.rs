@@ -375,7 +375,7 @@ impl ThumbnailPool {
                     idx,
                     Arc::clone(req.source),
                     req.max_edge,
-                    req.options,
+                    req.options.clone(),
                 );
             }
         }
@@ -535,7 +535,7 @@ fn run_thumbnail_job(
                 .map(|e| e.extension.as_str());
             let raw = source.read_bytes(job.index).map_err(|e| e.to_string())?;
             let decoded = decoder
-                .decode(&raw, ext, job.options, wic)
+                .decode(&raw, ext, job.options.clone(), wic)
                 .map_err(|e: DecodeError| e.to_string())?;
             let frame = decoded
                 .primary_frame()

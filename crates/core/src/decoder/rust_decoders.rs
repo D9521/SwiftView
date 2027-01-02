@@ -10,14 +10,15 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
-    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgb8, apply_icc_rgba8,
-    detect_has_alpha, gray_alpha8_to_bgra8_premul, gray8_to_bgra8_premul, rgb8_to_bgra8_premul,
-    rgba8_to_bgra8_premul, validate_dimensions,
+    MAX_ANIMATION_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgb8_to,
+    apply_icc_rgba8_to, detect_has_alpha, gray_alpha8_to_bgra8_premul, gray8_to_bgra8_premul,
+    rgb8_to_bgra8_premul, rgba8_to_bgra8_premul, validate_dimensions,
 };
 
 pub fn decode_png(
     bytes: &[u8],
     enable_icc: bool,
+    monitor_icc: Option<&[u8]>,
     exif: ExifSummary,
 ) -> Result<DecodedImage, DecodeError> {
     let mut decoder = PngDecoder::new(Cursor::new(bytes));
@@ -39,7 +40,13 @@ pub fn decode_png(
     let _pixels = validate_dimensions(width, height)?;
 
     if anim_frames > 1 {
-        return super::apng::decode_apng(reader, anim_frames, icc_profile.as_deref(), exif);
+        return super::apng::decode_apng(
+            reader,
+            anim_frames,
+            icc_profile.as_deref(),
+            monitor_icc,
+            exif,
+        );
     }
 
     let buf_size = reader
@@ -51,8 +58,12 @@ pub fn decode_png(
         .map_err(|e| DecodeError::InvalidData(format!("PNG frame: {e}")))?;
     raw.truncate(out_info.buffer_size());
 
-    let (pixels, has_icc, has_alpha) =
-        convert_png_pixels(&mut raw, out_info.color_type, icc_profile.as_deref())?;
+    let (pixels, has_icc, has_alpha) = convert_png_pixels(
+        &mut raw,
+        out_info.color_type,
+        icc_profile.as_deref(),
+        monitor_icc,
+    )?;
 
     let mut frame = DecodedFrame {
         width: out_info.width,
@@ -76,19 +87,16 @@ fn convert_png_pixels(
     raw: &mut [u8],
     color_type: ColorType,
     icc_profile: Option<&[u8]>,
+    monitor_icc: Option<&[u8]>,
 ) -> Result<(Vec<u8>, bool, bool), DecodeError> {
     let mut has_icc = false;
     let (pixels, may_have_alpha) = match color_type {
         ColorType::Rgba => {
-            if let Some(icc) = icc_profile {
-                has_icc = apply_icc_rgba8(raw, icc);
-            }
+            has_icc = apply_icc_rgba8_to(raw, icc_profile, monitor_icc);
             (rgba8_to_bgra8_premul(raw), true)
         }
         ColorType::Rgb => {
-            if let Some(icc) = icc_profile {
-                has_icc = apply_icc_rgb8(raw, icc);
-            }
+            has_icc = apply_icc_rgb8_to(raw, icc_profile, monitor_icc);
             (rgb8_to_bgra8_premul(raw), false)
         }
         ColorType::Grayscale => (gray8_to_bgra8_premul(raw), false),
@@ -106,6 +114,7 @@ fn convert_png_pixels(
 pub fn decode_jpeg(
     bytes: &[u8],
     enable_icc: bool,
+    monitor_icc: Option<&[u8]>,
     exif: ExifSummary,
 ) -> Result<DecodedImage, DecodeError> {
     let mut decoder = JpegDecoder::new(Cursor::new(bytes));
@@ -134,15 +143,11 @@ pub fn decode_jpeg(
     let mut has_icc = false;
     let (pixels, may_have_alpha) = match cs {
         ColorSpace::RGB => {
-            if let Some(icc) = &icc_profile {
-                has_icc = apply_icc_rgb8(&mut raw, icc);
-            }
+            has_icc = apply_icc_rgb8_to(&mut raw, icc_profile.as_deref(), monitor_icc);
             (rgb8_to_bgra8_premul(&raw), false)
         }
         ColorSpace::RGBA => {
-            if let Some(icc) = &icc_profile {
-                has_icc = apply_icc_rgba8(&mut raw, icc);
-            }
+            has_icc = apply_icc_rgba8_to(&mut raw, icc_profile.as_deref(), monitor_icc);
             (rgba8_to_bgra8_premul(&raw), true)
         }
         ColorSpace::Luma => (gray8_to_bgra8_premul(&raw), false),
@@ -176,6 +181,7 @@ pub fn decode_jpeg(
 pub fn decode_jxl(
     bytes: &[u8],
     enable_icc: bool,
+    monitor_icc: Option<&[u8]>,
     exif: ExifSummary,
 ) -> Result<DecodedImage, DecodeError> {
     let image = JxlImage::builder()
@@ -194,13 +200,13 @@ pub fn decode_jxl(
     let samples = fb.buf();
 
     let mut rgba = f32_samples_to_rgba8(samples, channels)?;
-    let mut has_icc = false;
-    if enable_icc {
-        let icc = image.rendered_icc();
-        if !icc.is_empty() {
-            has_icc = apply_icc_rgba8(&mut rgba, &icc);
-        }
-    }
+    let icc = if enable_icc {
+        let raw_icc = image.rendered_icc();
+        (!raw_icc.is_empty()).then_some(raw_icc)
+    } else {
+        None
+    };
+    let has_icc = apply_icc_rgba8_to(&mut rgba, icc.as_deref(), monitor_icc);
 
     let pixels = rgba8_to_bgra8_premul(&rgba);
     let has_alpha =
@@ -269,7 +275,11 @@ fn f32_samples_to_rgba8(samples: &[f32], channels: usize) -> Result<Vec<u8>, Dec
     Ok(rgba)
 }
 
-pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, DecodeError> {
+pub fn decode_gif(
+    bytes: &[u8],
+    monitor_icc: Option<&[u8]>,
+    exif: ExifSummary,
+) -> Result<DecodedImage, DecodeError> {
     let mut opts = GifDecodeOptions::new();
     opts.set_color_output(ColorOutput::RGBA);
     let mut decoder = opts
@@ -287,13 +297,14 @@ pub fn decode_gif(bytes: &[u8], exif: ExifSummary) -> Result<DecodedImage, Decod
         })?;
 
     let mut canvas = vec![0u8; canvas_bytes];
-    let frames = decode_gif_frames(&mut decoder, &mut canvas, canvas_w, canvas_h)?;
+    let (frames, has_icc) =
+        decode_gif_frames(&mut decoder, &mut canvas, canvas_w, canvas_h, monitor_icc)?;
 
     Ok(DecodedImage {
         frames,
         decoder_name: "gif (Rust)",
         exif,
-        has_icc: false,
+        has_icc,
     })
 }
 
@@ -302,9 +313,11 @@ fn decode_gif_frames(
     canvas: &mut [u8],
     canvas_w: u32,
     canvas_h: u32,
-) -> Result<Vec<DecodedFrame>, DecodeError> {
+    monitor_icc: Option<&[u8]>,
+) -> Result<(Vec<DecodedFrame>, bool), DecodeError> {
     let mut frames = Vec::new();
     let mut total_bytes = 0usize;
+    let mut has_icc = false;
 
     while frames.len() < MAX_ANIMATION_FRAMES {
         let Some(frame) = decoder
@@ -318,7 +331,13 @@ fn decode_gif_frames(
         blend_gif_frame(canvas, canvas_w as usize, canvas_h as usize, frame);
 
         let delay_ms = u32::from(frame.delay).saturating_mul(10);
-        let pixels = rgba8_to_bgra8_premul(canvas);
+        let pixels = if let Some(mon) = monitor_icc {
+            let mut copy = canvas.to_vec();
+            has_icc |= apply_icc_rgba8_to(&mut copy, None, Some(mon));
+            rgba8_to_bgra8_premul(&copy)
+        } else {
+            rgba8_to_bgra8_premul(canvas)
+        };
         let has_alpha = detect_has_alpha(PixelFormat::Bgra8Premul, &pixels);
         let decoded = DecodedFrame {
             width: canvas_w,
@@ -347,7 +366,7 @@ fn decode_gif_frames(
     if frames.is_empty() {
         return Err(DecodeError::InvalidData("GIF had zero frames".to_owned()));
     }
-    Ok(frames)
+    Ok((frames, has_icc))
 }
 
 fn blend_gif_frame(canvas: &mut [u8], canvas_w: usize, canvas_h: usize, frame: &gif::Frame<'_>) {

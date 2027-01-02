@@ -4,16 +4,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use swiftview_core::config::PhotoFolderAction;
+use swiftview_core::config::{ColorManagementMode, PhotoFolderAction};
 use swiftview_core::decoder::DecodedFrame;
 use swiftview_core::export::{scale_frame_bgra8, transform_frame_bgra8};
 use swiftview_core::file_ops::transfer_to_photo_folder;
 use swiftview_core::source::{FileListSource, ImageSource, SourceKind};
-use swiftview_core::viewport::AlignOnOpen;
+use swiftview_core::viewport::{AlignOnOpen, compute_spread};
 
 use super::AppController;
+use crate::color_profile::open_google_maps_url;
 use crate::export::{pick_save_image_path, save_frame_to_path};
-use crate::menu::copy_image_to_clipboard;
+use crate::menu::{copy_image_to_clipboard, copy_text_to_clipboard};
 use crate::wallpaper::{MonitorTarget, apply_frame_as_wallpaper};
 
 struct TransferPayload {
@@ -214,5 +215,106 @@ impl AppController {
             self.viewport.rotation(),
             self.viewport.flip(),
         ))
+    }
+
+    /// Re-detects the active monitor's ICC profile after moving across monitors or DPI change.
+    pub fn refresh_monitor_icc_if_changed(&mut self) {
+        if !self.monitor_icc.refresh_for_hwnd(self.hwnd) {
+            return;
+        }
+        if self.config.performance.color_management != ColorManagementMode::AutoMonitorIcc {
+            return;
+        }
+        self.invalidate_decoded_caches_and_reload();
+    }
+
+    /// Cycles color management mode (`AutoMonitorIcc` -> `SrgbOnly` -> `Disabled`).
+    pub fn cycle_color_management_mode(&mut self) {
+        let next = self.config.performance.color_management.cycle();
+        self.config.performance.color_management = next;
+        self.config.performance.enable_icc = next != ColorManagementMode::Disabled;
+        self.mark_config_dirty();
+        self.invalidate_decoded_caches_and_reload();
+
+        let suffix = if next == ColorManagementMode::AutoMonitorIcc {
+            self.monitor_icc
+                .active_profile_name()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_else(|| " (回退 sRGB)".to_owned())
+        } else {
+            String::new()
+        };
+        self.show_toast(format!("色彩管理：{}{suffix}", next.display_label()));
+    }
+
+    /// Toggles camera RAW decoding between instant embedded JPEG preview and full WIC RAW decode.
+    pub fn toggle_raw_preview_mode(&mut self) {
+        let next = !self.config.performance.prefer_raw_preview;
+        self.config.performance.prefer_raw_preview = next;
+        self.mark_config_dirty();
+        self.invalidate_decoded_caches_and_reload();
+        self.show_toast(if next {
+            "RAW 解碼：極速內嵌預覽（秒開）"
+        } else {
+            "RAW 解碼：完整 WIC 解碼"
+        });
+    }
+
+    pub(super) fn invalidate_decoded_caches_and_reload(&mut self) {
+        self.page_cache.clear();
+        self.gpu_cache.clear();
+        self.thumb_gpu_cache.clear();
+        self.request_current_window();
+        self.invalidate();
+    }
+
+    /// Copies the currently displayed EXIF / file metadata lines (single or dual-page) to clipboard.
+    pub fn copy_exif_to_clipboard(&mut self) {
+        let (primary, secondary) = self.build_exif_hud_lines(true);
+        if primary.is_empty() {
+            self.show_toast("目前沒有可複製的 EXIF 資訊");
+            return;
+        }
+        let mut text = primary.join("\r\n");
+        if !secondary.is_empty() {
+            text.push_str("\r\n\r\n---\r\n");
+            text.push_str(&secondary.join("\r\n"));
+        }
+        if copy_text_to_clipboard(self.hwnd, &text) {
+            self.show_toast("已複製 EXIF / 檔案資訊至剪貼簿");
+        }
+    }
+
+    /// Returns `true` if any currently displayed page has EXIF GPS coordinates.
+    pub fn current_has_gps(&mut self) -> bool {
+        self.current_gps_url().is_some()
+    }
+
+    /// Opens the current image's GPS location in Google Maps via the system default browser.
+    pub fn open_current_gps_in_maps(&mut self) {
+        let Some(url) = self.current_gps_url() else {
+            self.show_toast("目前圖片不含 GPS 拍攝座標");
+            return;
+        };
+        if open_google_maps_url(self.hwnd, &url) {
+            self.show_toast("已在預設瀏覽器開啟 Google Maps GPS 地點");
+        } else {
+            self.show_toast("無法開啟系統預設瀏覽器");
+        }
+    }
+
+    fn current_gps_url(&mut self) -> Option<String> {
+        let src = self.source.as_ref()?;
+        let spread = compute_spread(self.view_mode, self.current_index, src.len(), |i| {
+            self.page_dims.get(&i).copied()
+        })?;
+        for idx in spread.page_indices() {
+            if let Some(img) = self.page_cache.get(self.source_id, idx)
+                && let Some(url) = img.exif.google_maps_url()
+            {
+                return Some(url);
+            }
+        }
+        None
     }
 }

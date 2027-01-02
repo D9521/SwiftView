@@ -14,10 +14,11 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
+use super::metadata::extract_avif_animation_delays;
 use super::pixel::{
     DecodeError, DecodedFrame, DecodedImage, ExifSummary, MAX_ANIMATION_BYTES,
-    MAX_MULTIPAGE_FRAMES, PixelFormat, apply_exif_orientation, detect_has_alpha,
-    validate_dimensions,
+    MAX_MULTIPAGE_FRAMES, PixelFormat, apply_exif_orientation, apply_icc_rgba8_to,
+    detect_has_alpha, rgba8_to_bgra8_premul, validate_dimensions,
 };
 
 /// RAII guard for MTA COM apartment. Placed AFTER COM interface fields in `WicContext` so
@@ -77,6 +78,7 @@ impl WicContext {
         &self,
         bytes: &[u8],
         request_hdr: bool,
+        monitor_icc: Option<&[u8]>,
         exif: ExifSummary,
     ) -> Result<DecodedImage, DecodeError> {
         if bytes.is_empty() {
@@ -109,8 +111,44 @@ impl WicContext {
                 .min(MAX_MULTIPAGE_FRAMES)
         };
 
+        let avif_delays = extract_avif_animation_delays(bytes, max_frames);
+        let (frames, has_icc) = self.decode_wic_frame_loop(
+            &decoder,
+            max_frames,
+            request_hdr,
+            monitor_icc,
+            exif.orientation,
+            avif_delays.as_deref(),
+        )?;
+
+        let decoder_name = if avif_delays.is_some() && frames.len() > 1 {
+            "WIC (Animated AVIF)"
+        } else if frames.len() > 1 {
+            "WIC (Multi-page)"
+        } else {
+            "WIC"
+        };
+
+        Ok(DecodedImage {
+            frames,
+            decoder_name,
+            exif,
+            has_icc,
+        })
+    }
+
+    fn decode_wic_frame_loop(
+        &self,
+        decoder: &windows::Win32::Graphics::Imaging::IWICBitmapDecoder,
+        max_frames: usize,
+        request_hdr: bool,
+        monitor_icc: Option<&[u8]>,
+        orientation: u32,
+        avif_delays: Option<&[u32]>,
+    ) -> Result<(Vec<DecodedFrame>, bool), DecodeError> {
         let mut frames = Vec::with_capacity(max_frames.min(16));
         let mut total_bytes = 0usize;
+        let mut has_icc = false;
 
         for idx in 0..max_frames {
             // SAFETY: `idx < raw_count` for this valid WIC bitmap decoder.
@@ -124,8 +162,17 @@ impl WicContext {
                 Err(_) if !frames.is_empty() => break,
                 Err(e) => return Err(e),
             };
+            if let Some(delays) = avif_delays {
+                decoded_frame.delay_ms = delays.get(idx).copied().unwrap_or(100);
+            }
+            if !request_hdr
+                && let Some(mon) = monitor_icc
+                && apply_monitor_icc_to_bgra_frame(&mut decoded_frame, mon)
+            {
+                has_icc = true;
+            }
             if idx == 0 {
-                apply_exif_orientation(&mut decoded_frame, exif.orientation);
+                apply_exif_orientation(&mut decoded_frame, orientation);
             }
             total_bytes = total_bytes.saturating_add(decoded_frame.byte_size());
             frames.push(decoded_frame);
@@ -133,20 +180,42 @@ impl WicContext {
                 break;
             }
         }
-
-        let decoder_name = if frames.len() > 1 {
-            "WIC (Multi-page)"
-        } else {
-            "WIC"
-        };
-
-        Ok(DecodedImage {
-            frames,
-            decoder_name,
-            exif,
-            has_icc: false,
-        })
+        Ok((frames, has_icc))
     }
+}
+
+fn apply_monitor_icc_to_bgra_frame(frame: &mut DecodedFrame, monitor_icc: &[u8]) -> bool {
+    if frame.format != PixelFormat::Bgra8Premul {
+        return false;
+    }
+    let mut rgba = vec![0u8; frame.pixels.len()];
+    for (src, dst) in frame
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = src[3];
+        if a == 255 {
+            *dst = [src[2], src[1], src[0], 255];
+        } else if a == 0 {
+            *dst = [0, 0, 0, 0];
+        } else {
+            let a_u16 = u16::from(a);
+            *dst = [
+                ((u16::from(src[2]) * 255) / a_u16).min(255) as u8,
+                ((u16::from(src[1]) * 255) / a_u16).min(255) as u8,
+                ((u16::from(src[0]) * 255) / a_u16).min(255) as u8,
+                a,
+            ];
+        }
+    }
+    if !apply_icc_rgba8_to(&mut rgba, None, Some(monitor_icc)) {
+        return false;
+    }
+    frame.pixels = rgba8_to_bgra8_premul(&rgba);
+    true
 }
 
 fn convert_wic_frame(
