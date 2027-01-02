@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "swiftview-app"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "swiftview-core",
  "swiftview-win32-ui",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "swiftview-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "bcndecode",
  "crossbeam-channel",
@@ -1110,7 +1110,7 @@ dependencies = [
 
 [[package]]
 name = "swiftview-win32-ui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "swiftview-core",
  "windows",
