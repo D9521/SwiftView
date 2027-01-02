@@ -50,6 +50,10 @@ pub(super) fn apply_control_click(
             }
             return SettingsAction::None;
         }
+        ControlId::ClearReadingHistory => {
+            *status_hint = "已清除所有資料夾／壓縮檔閱讀記憶".to_owned();
+            return SettingsAction::ClearReadingHistory;
+        }
         other => apply_setting_mutation(other, hwnd, cfg),
     }
     cfg.sanitize();
@@ -64,6 +68,9 @@ fn apply_setting_mutation(id: ControlId, hwnd: HWND, cfg: &mut AppConfig) {
         ControlId::ToggleAlwaysOnTop => cfg.general.always_on_top = !cfg.general.always_on_top,
         ControlId::ToggleReopenLast => {
             cfg.general.reopen_last_on_start = !cfg.general.reopen_last_on_start
+        }
+        ControlId::ToggleRememberReading => {
+            cfg.general.remember_reading_progress = !cfg.general.remember_reading_progress
         }
         ControlId::ToggleLoopNav => cfg.files.loop_navigation = !cfg.files.loop_navigation,
         ControlId::ToggleArchives => cfg.files.enable_archives = !cfg.files.enable_archives,

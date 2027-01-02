@@ -2,6 +2,7 @@
 //! debounced SSD-friendly config persistence, and low-power minimize lifecycle.
 
 mod commands;
+mod reading_state;
 mod render_pass;
 mod thumbs;
 mod window_ops;
@@ -19,7 +20,8 @@ use swiftview_core::cache::{
 use swiftview_core::config::{AppConfig, DefaultViewPreset, DefaultZoomPreset};
 use swiftview_core::source::{ImageSource, open_source_sorted};
 use swiftview_core::viewport::{
-    AlignOnOpen, StripLayout, ViewMode, ViewportAction, ViewportController, ZoomMode, step_page,
+    AlignOnOpen, StripLayout, StripScrollAnchor, ViewMode, ViewportAction, ViewportController,
+    ZoomMode, step_page,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -29,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Result as WinResult;
 
+use self::reading_state::ReadingRuntimeState;
 use crate::context_menu::DarkContextMenu;
 use crate::graphics::{GraphicsContext, WindowSwapTarget};
 use crate::overlay::{HitTarget, OverlayLayout};
@@ -48,6 +51,7 @@ pub const TIMER_ANIMATION: usize = 1;
 pub const TIMER_SLIDESHOW: usize = 2;
 pub const TIMER_TOAST: usize = 3;
 pub const TIMER_CONFIG_SAVE: usize = 4;
+pub const TIMER_HISTORY_SAVE: usize = 5;
 const CONFIG_DEBOUNCE_MS: u32 = 800;
 
 pub struct AppController {
@@ -97,6 +101,7 @@ pub struct AppController {
     pub last_layout: Option<OverlayLayout>,
     pub settings_win: Option<Box<SettingsWindow>>,
     pub is_minimized: bool,
+    pub reading: ReadingRuntimeState,
     config_dirty: bool,
     last_saved_toml: String,
 }
@@ -107,9 +112,9 @@ impl AppController {
         let (gfx, target, fmts, hdr_active) = init_graphics_surface(hwnd, dpi, &config)?;
         let (page_cache, gpu_cache, thumb_cache, thumb_gpu_cache) = build_initial_caches(&config);
         let last_saved_toml = config.serialize_pretty().unwrap_or_default();
-        let strip_gap = config.view.strip_gap_px as f32;
         let viewport = build_initial_viewport(&target, &config);
         let view_mode = default_view_mode_from_cfg(&config);
+        let strip_layout = StripLayout::new(0, 900.0, config.view.strip_gap_px as f32);
 
         if config.general.always_on_top {
             post_app_msg(hwnd, WM_APP_SYNC_TOPMOST);
@@ -132,7 +137,7 @@ impl AppController {
             source_id: 0,
             current_index: 0,
             view_mode,
-            strip_layout: StripLayout::new(0, 900.0, strip_gap),
+            strip_layout,
             strip_scroll_y: 0.0,
             page_dims: HashMap::new(),
             pending_align: AlignOnOpen::Top,
@@ -159,6 +164,7 @@ impl AppController {
             last_layout: None,
             settings_win: None,
             is_minimized: false,
+            reading: ReadingRuntimeState::load(),
             config_dirty: false,
             last_saved_toml,
         })
@@ -200,8 +206,12 @@ impl AppController {
         }
         self.viewport
             .set_viewport_size(width_px as f32, height_px as f32);
+        let strip_anchor = self.capture_strip_anchor_if_in_strip();
         self.strip_layout
             .set_strip_width((width_px as f32).min(1100.0));
+        if let Some(a) = strip_anchor {
+            self.strip_scroll_y = self.strip_layout.resolve_anchor_y(a, height_px as f32);
+        }
         self.context_menu = None;
     }
 
@@ -245,7 +255,9 @@ impl AppController {
             return;
         }
         self.is_minimized = true;
+        self.record_current_reading_state();
         self.flush_config_if_dirty();
+        self.flush_history_if_dirty();
         // SAFETY: Killing periodic animation and slideshow timers so minimized app wakes 0 times/s.
         unsafe {
             let _k1 = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
@@ -266,7 +278,13 @@ impl AppController {
             return;
         }
         self.is_minimized = false;
-        self.update_animation_timer();
+        if self.view_mode == ViewMode::Strip {
+            let now = self.now_ms();
+            let _ = self.reading.strip_anims.resume_at(now);
+            self.sync_strip_animations();
+        } else {
+            self.update_animation_timer();
+        }
         if self.slideshow_active {
             // SAFETY: Resuming active slideshow timer after restore.
             unsafe {
@@ -317,15 +335,16 @@ impl AppController {
         focus_idx: usize,
         recent: Option<&Path>,
     ) {
+        self.record_current_reading_state();
         let prev_id = self.source_id;
         self.source_id = self.source_id.saturating_add(1);
         self.page_cache.remove_source(prev_id);
         self.gpu_cache.remove_source(prev_id);
         self.clear_thumb_resources_for_source(prev_id);
         self.page_dims.clear();
+        self.reading.reset_for_new_source();
 
         let total = arc_src.len();
-        self.source = Some(arc_src);
         self.current_index = focus_idx.min(total.saturating_sub(1));
         let gap = self.config.view.strip_gap_px as f32;
         self.strip_layout = StripLayout::new(total, (self.target.width_px as f32).min(1100.0), gap);
@@ -334,6 +353,9 @@ impl AppController {
         self.anim_frame_idx = 0;
         self.multipage_idx = 0;
         self.enter_multipage_at_end = false;
+
+        self.restore_reading_state_for_source(recent, arc_src.as_ref());
+        self.source = Some(arc_src);
 
         if !self.config.general.skip_save_recent
             && let Some(p) = recent
@@ -388,7 +410,15 @@ impl AppController {
                     let delta =
                         self.strip_layout
                             .update_page_dims(res.index, w, h, self.strip_scroll_y);
-                    self.strip_scroll_y = (self.strip_scroll_y + delta).max(0.0);
+                    if let Some(anchor) = self.reading.pending_strip_anchor
+                        && res.index == anchor.page_index
+                    {
+                        let vp_h = self.target.height_px as f32;
+                        self.strip_scroll_y = self.strip_layout.resolve_anchor_y(anchor, vp_h);
+                        self.reading.pending_strip_anchor = None;
+                    } else {
+                        self.strip_scroll_y = (self.strip_scroll_y + delta).max(0.0);
+                    }
                     self.page_cache
                         .insert(res.source_id, res.index, Arc::clone(&img), &pinned);
                     self.maybe_enqueue_decoded_thumb(res.source_id, res.index, img);
@@ -432,7 +462,13 @@ impl AppController {
             && let Some((top, _)) = self.strip_layout.page_rect_y(clamped)
         {
             self.strip_scroll_y = top;
+            self.reading.saved_strip_anchor = Some(StripScrollAnchor {
+                page_index: clamped,
+                page_offset_frac: 0.0,
+            });
+            self.reading.pending_strip_anchor = None;
         }
+        self.record_current_reading_state();
         self.sync_viewport_for_current();
         self.update_animation_timer();
         self.request_current_window();

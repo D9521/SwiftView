@@ -28,6 +28,15 @@ pub fn is_supported_image_name(name: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_supported_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    SUPPORTED_IMAGE_EXTS.contains(&lower.as_str())
+}
+
+#[must_use]
 pub fn is_supported_archive_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;

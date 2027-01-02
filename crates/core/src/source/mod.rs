@@ -1,10 +1,12 @@
 pub mod folder;
+pub mod list_src;
 pub mod natural_sort;
 pub mod rar;
 pub mod sevenz_src;
 pub mod sibling;
 pub mod zip_src;
 
+pub use self::list_src::FileListSource;
 pub use self::sibling::find_adjacent_source;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +29,7 @@ pub enum SourceKind {
     SevenZ,
     Rar,
     Memory,
+    FileList,
 }
 
 /// Single in-memory image source (used for clipboard paste `Ctrl+V`).

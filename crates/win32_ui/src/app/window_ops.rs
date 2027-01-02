@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use swiftview_core::viewport::{AlignOnOpen, StripLayout, ViewMode};
+use swiftview_core::viewport::{AlignOnOpen, ViewMode};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -16,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    AppController, IS_FULLSCREEN_FLAG, TIMER_ANIMATION, TIMER_CONFIG_SAVE, TIMER_SLIDESHOW,
-    TIMER_TOAST, WM_APP_SYNC_TOPMOST, post_app_msg,
+    AppController, IS_FULLSCREEN_FLAG, TIMER_ANIMATION, TIMER_CONFIG_SAVE, TIMER_HISTORY_SAVE,
+    TIMER_SLIDESHOW, TIMER_TOAST, WM_APP_SYNC_TOPMOST, post_app_msg,
 };
 use crate::graphics::{WindowSwapTarget, client_size_px_raw};
 use crate::settings::{SettingsAction, SettingsWindow};
@@ -152,14 +152,7 @@ impl AppController {
                 ViewMode::DoubleLtr { cover_alone: cover }
             };
         }
-        if let Some(src) = &self.source {
-            let gap = self.config.view.strip_gap_px as f32;
-            self.strip_layout =
-                StripLayout::new(src.len(), (self.target.width_px as f32).min(1100.0), gap);
-            for (&idx, &(w, h)) in &self.page_dims {
-                let _d = self.strip_layout.update_page_dims(idx, w, h, 0.0);
-            }
-        }
+        self.apply_strip_gap_and_preserve_scroll();
         self.mark_config_dirty();
         self.invalidate();
     }
@@ -177,8 +170,13 @@ impl AppController {
                 self.on_settings_config_changed();
                 None
             }
+            SettingsAction::ClearReadingHistory => {
+                self.clear_reading_history();
+                None
+            }
             SettingsAction::CloseRequested => {
                 self.flush_config_if_dirty();
+                self.flush_history_if_dirty();
                 self.settings_win
                     .take()
                     .map(|win| win.release_target_for_close(&self.gfx))
@@ -190,6 +188,7 @@ impl AppController {
     pub fn on_timer(&mut self, timer_id: usize) {
         match timer_id {
             TIMER_CONFIG_SAVE => self.flush_config_if_dirty(),
+            TIMER_HISTORY_SAVE => self.flush_history_if_dirty(),
             TIMER_TOAST => {
                 if self.toast_until.is_some_and(|t| Instant::now() >= t) {
                     self.toast_text = None;
@@ -202,6 +201,10 @@ impl AppController {
                 self.navigate_delta(1, AlignOnOpen::Top);
             }
             TIMER_ANIMATION if !self.is_minimized => {
+                if self.view_mode == ViewMode::Strip {
+                    self.tick_strip_animations();
+                    return;
+                }
                 if let Some(img) = self.page_cache.get(self.source_id, self.current_index)
                     && img.is_animated()
                 {

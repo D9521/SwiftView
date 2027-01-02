@@ -304,11 +304,15 @@ fn handle_mouse_wheel(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
             let shift = -(delta as f32 / 120.0) * step;
             let max_y = (app.strip_layout.total_height() - app.target.height_px as f32).max(0.0);
             app.strip_scroll_y = (app.strip_scroll_y + shift).clamp(0.0, max_y);
+            app.reading.pending_strip_anchor = None;
+            let _ = app.capture_strip_anchor_if_in_strip();
             let new_page = app.strip_layout.page_at_y(app.strip_scroll_y + 16.0);
             if new_page != app.current_index {
                 app.current_index = new_page;
                 app.request_current_window();
             }
+            app.record_current_reading_state();
+            app.sync_strip_animations();
             app.invalidate();
             return;
         }
@@ -363,38 +367,53 @@ fn dispatch_modifier_key(
     alt: bool,
 ) -> bool {
     if ctrl {
-        match vk {
-            k if k == b'O' as u16 => {
-                if let Some(p) = pick_open_file(hwnd) {
-                    app.open_path(&p);
-                }
-            }
-            k if k == b'C' as u16 => {
-                let cmd = if shift {
-                    MenuCommand::CopyPath
-                } else {
-                    MenuCommand::CopyImage
-                };
-                app.handle_menu_command(cmd);
-            }
-            k if k == b'V' as u16 => app.handle_menu_command(MenuCommand::PasteImage),
-            k if k == b'A' as u16 => app.handle_menu_command(MenuCommand::ToggleAlwaysOnTop),
-            k if k == b'E' as u16 => app.handle_menu_command(MenuCommand::OpenExternal),
-            k if k == VK_RETURN.0 => app.handle_menu_command(MenuCommand::RevealInExplorer),
-            _ => return false,
-        }
-        return true;
+        return dispatch_ctrl_key(app, hwnd, vk, shift, alt);
     }
     if alt {
-        match vk {
-            k if k == b'H' as u16 => app.handle_menu_command(MenuCommand::ToggleHdr),
-            k if k == b'W' as u16 => app.handle_menu_command(MenuCommand::ToggleSlideshow),
-            k if k == b'B' as u16 => app.handle_menu_command(MenuCommand::ToggleBookmark),
-            _ => return false,
-        }
-        return true;
+        return dispatch_alt_key(app, vk);
     }
     false
+}
+
+fn dispatch_ctrl_key(app: &mut AppController, hwnd: HWND, vk: u16, shift: bool, alt: bool) -> bool {
+    if !shift && !alt && (b'1' as u16..=b'9' as u16).contains(&vk) {
+        app.set_slideshow_interval_secs(u32::from(vk - b'0' as u16));
+        return true;
+    }
+    match vk {
+        k if k == b'O' as u16 => {
+            if let Some(p) = pick_open_file(hwnd) {
+                app.open_path(&p);
+            }
+        }
+        k if k == b'C' as u16 => {
+            let cmd = if shift {
+                MenuCommand::CopyPath
+            } else {
+                MenuCommand::CopyImage
+            };
+            app.handle_menu_command(cmd);
+        }
+        k if k == b'V' as u16 => app.handle_menu_command(MenuCommand::PasteImage),
+        k if k == b'A' as u16 => app.handle_menu_command(MenuCommand::ToggleAlwaysOnTop),
+        k if k == b'E' as u16 => app.handle_menu_command(MenuCommand::OpenExternal),
+        k if k == b'R' as u16 => app.jump_random_page(),
+        k if k == VK_NEXT.0 => app.jump_pages_by(100),
+        k if k == VK_PRIOR.0 => app.jump_pages_by(-100),
+        k if k == VK_RETURN.0 => app.handle_menu_command(MenuCommand::RevealInExplorer),
+        _ => return false,
+    }
+    true
+}
+
+fn dispatch_alt_key(app: &mut AppController, vk: u16) -> bool {
+    match vk {
+        k if k == b'H' as u16 => app.handle_menu_command(MenuCommand::ToggleHdr),
+        k if k == b'W' as u16 => app.handle_menu_command(MenuCommand::ToggleSlideshow),
+        k if k == b'B' as u16 => app.handle_menu_command(MenuCommand::ToggleBookmark),
+        _ => return false,
+    }
+    true
 }
 
 fn pan_by_arrow_key(app: &mut AppController, vk: u16) -> bool {
@@ -421,6 +440,14 @@ fn dispatch_page_step_key(app: &mut AppController, vk: u16, shift: bool) -> bool
     }
     if shift && (vk == VK_SPACE.0 || vk == VK_BACK.0) {
         app.nudge_single_page(if vk == VK_SPACE.0 { 1 } else { -1 });
+        return true;
+    }
+    if shift && (vk == VK_NEXT.0 || vk == VK_RIGHT.0) {
+        app.jump_pages_by(10);
+        return true;
+    }
+    if shift && (vk == VK_PRIOR.0 || vk == VK_LEFT.0) {
+        app.jump_pages_by(-10);
         return true;
     }
     if vk == VK_RIGHT.0 || vk == VK_NEXT.0 || vk == VK_SPACE.0 {

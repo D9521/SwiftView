@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
 pub mod layout;
+pub mod strip_anim;
 
 pub use layout::{
-    SpreadSlots, StripLayout, ViewMode, align_anchor_for_cover_toggle, compute_spread,
-    is_wide_spread, step_page, step_single_page,
+    SpreadSlots, StripLayout, StripScrollAnchor, ViewMode, align_anchor_for_cover_toggle,
+    compute_spread, is_wide_spread, pick_random_page, step_page, step_pages_by, step_single_page,
 };
+pub use strip_anim::StripAnimationScheduler;
 
 use crate::config::{DoubleClickAction, EdgeTurnDebounce, MouseConfig, WheelBehavior};
 

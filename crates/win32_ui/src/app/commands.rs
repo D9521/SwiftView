@@ -471,6 +471,11 @@ impl AppController {
             MenuCommand::QuickCopyFirst => self.copy_current_to_folder(0),
             MenuCommand::PrevSiblingSource => self.switch_adjacent_source(-1),
             MenuCommand::NextSiblingSource => self.switch_adjacent_source(1),
+            MenuCommand::JumpPrev10 => self.jump_pages_by(-10),
+            MenuCommand::JumpNext10 => self.jump_pages_by(10),
+            MenuCommand::JumpPrev100 => self.jump_pages_by(-100),
+            MenuCommand::JumpNext100 => self.jump_pages_by(100),
+            MenuCommand::JumpRandom => self.jump_random_page(),
             MenuCommand::MoveToRecycleBin => self.delete_current_to_recycle_bin(),
             MenuCommand::AddCopyFolder => {
                 if let Some(folder) = pick_folder(self.hwnd) {
@@ -558,13 +563,17 @@ impl AppController {
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        self.view_mode = mode;
-        if mode == ViewMode::Strip
-            && let Some((top, _)) = self.strip_layout.page_rect_y(self.current_index)
-        {
-            self.strip_scroll_y = top;
+        if self.view_mode == ViewMode::Strip && mode != ViewMode::Strip {
+            let _ = self.capture_strip_anchor_if_in_strip();
+            self.reading.strip_anims.clear();
         }
+        self.view_mode = mode;
+        if mode == ViewMode::Strip {
+            self.restore_strip_scroll_for_current();
+        }
+        self.record_current_reading_state();
         self.sync_viewport_for_current();
+        self.update_animation_timer();
         self.request_current_window();
         self.invalidate();
     }
@@ -582,6 +591,7 @@ impl AppController {
             self.sync_viewport_for_current();
             self.request_current_window();
         }
+        self.record_current_reading_state();
         self.show_toast(if next_cover {
             "首頁封面獨立：已開啟"
         } else {
@@ -598,6 +608,7 @@ impl AppController {
         let is_rtl = matches!(self.view_mode, ViewMode::DoubleRtl { .. });
         self.config.view.double_page_rtl = is_rtl;
         self.mark_config_dirty();
+        self.record_current_reading_state();
         self.sync_viewport_for_current();
         self.show_toast(if is_rtl {
             "已對調為日漫雙頁 (RTL 右→左)"
@@ -617,6 +628,7 @@ impl AppController {
             self.config.files.loop_navigation,
         );
         if next != self.current_index {
+            self.reading.double_page_offset_active = !self.reading.double_page_offset_active;
             self.navigate_to(next, AlignOnOpen::Top);
             self.show_toast(if delta > 0 {
                 "雙頁錯頁微調 +1 頁"
@@ -710,6 +722,10 @@ impl AppController {
         };
         if src.kind() == SourceKind::Memory {
             self.show_toast("剪貼簿影像沒有相鄰的資料夾或壓縮檔");
+            return;
+        }
+        if src.kind() == SourceKind::FileList {
+            self.show_toast("自訂瀏覽清單沒有相鄰的資料夾或壓縮檔");
             return;
         }
         let current = src.container_path().to_path_buf();

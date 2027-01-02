@@ -66,6 +66,7 @@ pub enum ControlId {
     ToggleConfirmDelete,
     ToggleAlwaysOnTop,
     ToggleReopenLast,
+    ToggleRememberReading,
     ToggleLoopNav,
     ToggleArchives,
     SortBy(SortOrder),
@@ -105,6 +106,7 @@ pub enum ControlId {
     // Tab 6: Bookmarks & History
     OpenConfigDir,
     ClearRecents,
+    ClearReadingHistory,
     ClearBookmarks,
     // Tab 7: Image Folders
     AddCopyFolder,

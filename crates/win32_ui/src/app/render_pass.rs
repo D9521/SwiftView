@@ -201,7 +201,13 @@ impl AppController {
     }
 
     fn active_frame_index(&self, page_idx: usize, img: &DecodedImage) -> usize {
-        if page_idx != self.current_index || img.frames.is_empty() {
+        if img.frames.is_empty() {
+            return 0;
+        }
+        if self.view_mode == ViewMode::Strip && img.is_animated() {
+            return self.reading.strip_anims.frame_for(page_idx).unwrap_or(0) % img.frames.len();
+        }
+        if page_idx != self.current_index {
             return 0;
         }
         if img.is_animated() {
@@ -314,11 +320,18 @@ impl AppController {
     }
 
     pub(super) fn update_animation_timer(&mut self) {
+        if self.is_minimized {
+            unsafe {
+                let _k = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
+            }
+            return;
+        }
+        if self.view_mode == ViewMode::Strip {
+            self.sync_strip_animations();
+            return;
+        }
         unsafe {
             let _k = KillTimer(Some(self.hwnd), TIMER_ANIMATION);
-        }
-        if self.is_minimized {
-            return;
         }
         if let Some(img) = self.page_cache.get(self.source_id, self.current_index)
             && img.is_animated()

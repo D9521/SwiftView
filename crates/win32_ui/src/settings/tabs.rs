@@ -41,12 +41,18 @@ const ASSOC_ROWS: [(&str, &str, bool); 14] = [
     ("rar / cbr", "動態載入 UnRAR64.dll", false),
 ];
 
-const KEYBOARD_ROWS: [(&str, &str, &str); 13] = [
+const KEYBOARD_ROWS: [(&str, &str, &str); 16] = [
     ("快速鍵", "分類", "功能說明"),
     (
         "← / → / Space / Backspace",
         "翻頁",
         "上一張 / 下一張（PgUp / PgDn 同效）",
+    ),
+    ("Shift+←/→/PgUp/PgDn", "跳頁", "快速跳轉 -10 / +10 頁"),
+    (
+        "Ctrl+PgUp / Ctrl+PgDn",
+        "跳頁",
+        "快速跳轉 -100 / +100 頁（Ctrl+R 隨機跳頁）",
     ),
     ("[ / ]", "來源", "切換至上一個 / 下一個同層資料夾或壓縮檔"),
     (
@@ -58,6 +64,11 @@ const KEYBOARD_ROWS: [(&str, &str, &str); 13] = [
         "S / C / Shift+Space",
         "雙頁",
         "左右頁對調 / 首頁封面獨立 / 錯頁微調 ±1 頁",
+    ),
+    (
+        "Alt+W / Ctrl+1~9",
+        "幻燈片",
+        "開關幻燈片放映 / 即時設定 1~9 秒放映間隔",
     ),
     (
         "+ / - / 0 / * / L",
@@ -85,9 +96,9 @@ const KEYBOARD_ROWS: [(&str, &str, &str); 13] = [
         "在檔案總管中顯示 / 使用外部關聯程式開啟",
     ),
     (
-        "Ins / Delete",
+        "Ins / Delete / Shift+拖放",
         "檔案",
-        "快速複製至第一個目標資料夾 / 安全移至資源回收筒",
+        "快速複製至資料夾 / 移至回收筒 / 附加至目前清單",
     ),
     (
         "Ctrl+A / Tab / Enter",
@@ -150,6 +161,11 @@ fn build_tab_general(l: &mut SettingsPageLayout, x: f32, y: f32, w: f32, cfg: &A
                 "啟動時自動開啟上次瀏覽的檔案／資料夾",
                 ControlId::ToggleReopenLast,
                 g.reopen_last_on_start,
+            ),
+            (
+                "記憶各資料夾／壓縮檔的最後閱讀頁次與雙頁排版",
+                ControlId::ToggleRememberReading,
+                g.remember_reading_progress,
             ),
             (
                 "循環瀏覽（最後一張自動接回第一張）",
@@ -476,12 +492,13 @@ fn push_strip_gap_card(l: &mut SettingsPageLayout, x: f32, y: f32, w: f32, gap: 
         x,
         y,
         w,
-        "在條漫模式下插入頁面間距",
+        "在條漫模式下插入頁面間距（即時熱套用）",
         &[
-            (ControlId::StripGap(0), "無間距 (0px)", gap == 0),
-            (ControlId::StripGap(8), "標準 (8px)", gap == 8),
-            (ControlId::StripGap(16), "寬鬆 (16px)", gap == 16),
-            (ControlId::StripGap(24), "加寬 (24px)", gap == 24),
+            (ControlId::StripGap(0), "0 px", gap == 0),
+            (ControlId::StripGap(8), "8 px", gap == 8),
+            (ControlId::StripGap(16), "16 px", gap == 16),
+            (ControlId::StripGap(32), "32 px", gap == 32),
+            (ControlId::StripGap(64), "64 px", gap == 64),
         ],
     )
 }

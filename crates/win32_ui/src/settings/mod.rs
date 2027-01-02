@@ -46,6 +46,7 @@ static REGISTER_SETTINGS_CLASS: Once = Once::new();
 pub enum SettingsAction {
     None,
     ConfigChanged,
+    ClearReadingHistory,
     CloseRequested,
 }
 

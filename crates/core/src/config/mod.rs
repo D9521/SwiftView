@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod history;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -135,6 +137,7 @@ pub struct GeneralConfig {
     pub sort_order: SortOrder,
     pub skip_save_recent: bool,
     pub arrow_keys_pan_only: bool,
+    pub remember_reading_progress: bool,
 }
 
 impl Default for GeneralConfig {
@@ -147,6 +150,7 @@ impl Default for GeneralConfig {
             sort_order: SortOrder::NaturalName,
             skip_save_recent: false,
             arrow_keys_pan_only: false,
+            remember_reading_progress: true,
         }
     }
 }

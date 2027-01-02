@@ -26,6 +26,7 @@ const AIM_RETREAT_TOLERANCE_DIP: f32 = 1.0;
 pub enum SubmenuKind {
     Sort,
     ViewMode,
+    Jump,
     Rotate,
     Zoom,
 }
@@ -661,6 +662,7 @@ fn build_main_view_rows(ctx: ContextMenuContext) -> Vec<MenuRow> {
     vec![
         sub_row("排序方式", "Alt+S", SubmenuKind::Sort),
         sub_row("檢視模式", "1-5", SubmenuKind::ViewMode),
+        sub_row("快速跳頁", "Ctrl+R", SubmenuKind::Jump),
         sub_row("旋轉與翻轉", "", SubmenuKind::Rotate),
         sub_row("縮放...", "Alt+Z", SubmenuKind::Zoom),
         action_row(
@@ -752,9 +754,51 @@ fn build_submenu_rows(kind: SubmenuKind, ctx: ContextMenuContext) -> Vec<MenuRow
     match kind {
         SubmenuKind::Sort => build_sort_submenu(ctx),
         SubmenuKind::ViewMode => build_view_submenu(ctx),
+        SubmenuKind::Jump => build_jump_submenu(ctx),
         SubmenuKind::Rotate => build_rotate_submenu(ctx),
         SubmenuKind::Zoom => build_zoom_submenu(ctx),
     }
+}
+
+fn build_jump_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {
+    vec![
+        action_row(
+            "前進 10 頁",
+            "Shift+PgDn",
+            MenuCommand::JumpNext10,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "後退 10 頁",
+            "Shift+PgUp",
+            MenuCommand::JumpPrev10,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "前進 100 頁",
+            "Ctrl+PgDn",
+            MenuCommand::JumpNext100,
+            ctx.has_image,
+            false,
+        ),
+        action_row(
+            "後退 100 頁",
+            "Ctrl+PgUp",
+            MenuCommand::JumpPrev100,
+            ctx.has_image,
+            false,
+        ),
+        MenuRow::Separator,
+        action_row(
+            "隨機跳頁",
+            "Ctrl+R",
+            MenuCommand::JumpRandom,
+            ctx.has_image,
+            false,
+        ),
+    ]
 }
 
 fn build_sort_submenu(ctx: ContextMenuContext) -> Vec<MenuRow> {

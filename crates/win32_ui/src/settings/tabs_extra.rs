@@ -203,8 +203,9 @@ pub(super) fn build_tab_bookmarks(
             cfg.files.recent_files.len()
         ),
         &[
-            (ControlId::OpenConfigDir, "開啟設定與書籤資料夾", false),
+            (ControlId::OpenConfigDir, "開啟設定資料夾", false),
             (ControlId::ClearRecents, "清除最近紀錄", false),
+            (ControlId::ClearReadingHistory, "清除閱讀記憶", false),
             (ControlId::ClearBookmarks, "清空所有書籤", false),
         ],
     );

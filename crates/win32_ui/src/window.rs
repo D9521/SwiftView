@@ -2,7 +2,7 @@
 //! maximized `WM_NCCALCSIZE` inset, minimum track bounds, drag-and-drop, and settings routing.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -21,7 +21,7 @@ use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ESCAPE, VK_SHIFT};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
@@ -187,7 +187,9 @@ pub(crate) fn init_controller_for_hwnd(hwnd: HWND) -> WinResult<()> {
 pub(crate) fn cleanup_app_state() {
     APP_STATE.with(|slot| {
         if let Some(mut ctrl) = slot.borrow_mut().take() {
+            ctrl.record_current_reading_state();
             ctrl.flush_config_if_dirty();
+            ctrl.flush_history_if_dirty();
             if let Some(win) = ctrl.settings_win.take() {
                 win.close_and_destroy(&ctrl.gfx);
             }
@@ -347,11 +349,7 @@ unsafe extern "system" fn main_wnd_proc(
             handle_key_down(hwnd, wparam.0 as u16);
             LRESULT(0)
         }
-        WM_CLOSE => {
-            with_app(AppController::flush_config_if_dirty);
-            let _d = unsafe { DestroyWindow(hwnd) };
-            LRESULT(0)
-        }
+        WM_CLOSE => handle_close_msg(hwnd),
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -362,6 +360,16 @@ unsafe extern "system" fn main_wnd_proc(
 
 /// Insets a maximized frameless window cleanly to the monitor work area so edges & top-right
 /// caption buttons are never clipped by Windows' 8px invisible sizing frame overhang.
+fn handle_close_msg(hwnd: HWND) -> LRESULT {
+    with_app(|app| {
+        app.record_current_reading_state();
+        app.flush_config_if_dirty();
+        app.flush_history_if_dirty();
+    });
+    let _d = unsafe { DestroyWindow(hwnd) };
+    LRESULT(0)
+}
+
 fn handle_nccalcsize(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let is_fullscreen = IS_FULLSCREEN_FLAG.load(Ordering::Relaxed);
     // SAFETY: Checking maximized state and adjusting `NCCALCSIZE_PARAMS.rgrc[0]` when zoomed.
@@ -511,12 +519,28 @@ fn handle_nc_hittest(hwnd: HWND, lparam: LPARAM) -> LRESULT {
 }
 
 fn handle_drop_files(hdrop: HDROP) {
+    // SAFETY: Querying VK_SHIFT state and dropped paths from valid HDROP handle.
+    let shift_held = unsafe { (GetKeyState(i32::from(VK_SHIFT.0)) & (1i16 << 15)) != 0 };
+    let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) }.min(10_000);
+    let mut paths = Vec::with_capacity(count as usize);
     let mut buf = vec![0u16; 4096];
-    let len = unsafe { DragQueryFileW(hdrop, 0, Some(&mut buf)) };
+    for idx in 0..count {
+        let len = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) } as usize;
+        if len > 0
+            && let Some(slice) = buf.get(..len)
+        {
+            paths.push(PathBuf::from(String::from_utf16_lossy(slice)));
+        }
+    }
     unsafe { DragFinish(hdrop) };
-    if len == 0 {
+    if paths.is_empty() {
         return;
     }
-    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
-    with_app(|app| app.open_path(Path::new(&path_str)));
+    with_app(|app| {
+        if shift_held {
+            app.append_dropped_paths(&paths);
+        } else {
+            app.open_dropped_paths(&paths);
+        }
+    });
 }

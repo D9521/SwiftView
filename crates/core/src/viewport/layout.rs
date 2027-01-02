@@ -211,6 +211,55 @@ pub fn step_single_page(current: usize, delta: i32, total_pages: usize, loop_nav
     if loop_nav { last } else { 0 }
 }
 
+/// Jumps forward or backward by `delta` logical pages (e.g. `±10`, `±100`),
+/// wrapping around when `loop_nav` is enabled or clamping to `[0, total_pages - 1]`.
+#[must_use]
+pub fn step_pages_by(current: usize, delta: i32, total_pages: usize, loop_nav: bool) -> usize {
+    if total_pages <= 1 || delta == 0 {
+        return current.min(total_pages.saturating_sub(1));
+    }
+    let last = total_pages.saturating_sub(1);
+    let clamped_cur = current.min(last);
+    if !loop_nav {
+        return if delta > 0 {
+            clamped_cur.saturating_add(delta as usize).min(last)
+        } else {
+            clamped_cur.saturating_sub(delta.unsigned_abs() as usize)
+        };
+    }
+    let total_i128 = total_pages as i128;
+    let shifted = (clamped_cur as i128 + i128::from(delta)).rem_euclid(total_i128);
+    usize::try_from(shifted).unwrap_or(0)
+}
+
+/// Picks a pseudo-random page index distinct from `current` whenever `total_pages > 1`,
+/// using a lightweight SplitMix64 mixer over `seed` (zero external RNG dependencies).
+#[must_use]
+pub fn pick_random_page(current: usize, total_pages: usize, seed: u64) -> usize {
+    if total_pages <= 1 {
+        return 0;
+    }
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+
+    let span = (total_pages - 1) as u64;
+    let pick = usize::try_from(z % span).unwrap_or(0);
+    if pick >= current.min(total_pages - 1) {
+        pick + 1
+    } else {
+        pick
+    }
+}
+
+/// Resolution-independent scroll anchor in Strip mode (page index + fractional offset inside page).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StripScrollAnchor {
+    pub page_index: usize,
+    pub page_offset_frac: f32,
+}
+
 /// Re-aligns `current` anchor onto the new spread parity immediately after toggling `cover_alone`
 /// so the user sees `(1,2)(3,4)` switch cleanly to `(0)(1,2)` (or vice versa) without losing place.
 #[must_use]
@@ -353,6 +402,63 @@ impl StripLayout {
         self.rebuild_prefix();
     }
 
+    pub fn set_page_gap(&mut self, new_gap: f32) {
+        let clamped = new_gap.clamp(0.0, 64.0);
+        if (clamped - self.page_gap).abs() < 0.25 {
+            return;
+        }
+        self.page_gap = clamped;
+        self.rebuild_prefix();
+    }
+
+    #[must_use]
+    pub fn page_gap(&self) -> f32 {
+        self.page_gap
+    }
+
+    /// Captures a resolution-independent anchor for `scroll_y` so resizing or toggling view modes
+    /// restores the exact intra-page reading position.
+    #[must_use]
+    pub fn capture_anchor(&self, scroll_y: f32) -> StripScrollAnchor {
+        if self.heights.is_empty() {
+            return StripScrollAnchor {
+                page_index: 0,
+                page_offset_frac: 0.0,
+            };
+        }
+        let page_index = self.page_at_y(scroll_y);
+        let Some((top, h)) = self.page_rect_y(page_index) else {
+            return StripScrollAnchor {
+                page_index: 0,
+                page_offset_frac: 0.0,
+            };
+        };
+        let frac = ((scroll_y - top) / h.max(1.0)).clamp(0.0, 1.0);
+        StripScrollAnchor {
+            page_index,
+            page_offset_frac: frac,
+        }
+    }
+
+    /// Resolves a previously captured `StripScrollAnchor` back to a clamped `scroll_y` in pixels.
+    #[must_use]
+    pub fn resolve_anchor_y(&self, anchor: StripScrollAnchor, viewport_h: f32) -> f32 {
+        if self.heights.is_empty() {
+            return 0.0;
+        }
+        let idx = anchor.page_index.min(self.heights.len().saturating_sub(1));
+        let Some((top, h)) = self.page_rect_y(idx) else {
+            return 0.0;
+        };
+        let frac = if anchor.page_offset_frac.is_finite() {
+            anchor.page_offset_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let max_y = (self.total_height - viewport_h.max(1.0)).max(0.0);
+        (top + frac * h).clamp(0.0, max_y)
+    }
+
     /// Strictly culls to `[first..=last]` pages intersecting `[scroll_y, scroll_y + viewport_h]`,
     /// expanded by `overscan_pages` on each side.
     #[must_use]
@@ -419,5 +525,47 @@ impl StripLayout {
     #[must_use]
     pub fn default_aspect(&self) -> f32 {
         self.default_aspect
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_pages_by_clamps_and_loops_cleanly() {
+        assert_eq!(step_pages_by(5, 10, 20, false), 15);
+        assert_eq!(step_pages_by(15, 10, 20, false), 19);
+        assert_eq!(step_pages_by(3, -10, 20, false), 0);
+        assert_eq!(step_pages_by(15, 10, 20, true), 5);
+        assert_eq!(step_pages_by(3, -10, 20, true), 13);
+        assert_eq!(step_pages_by(0, 100, 1, true), 0);
+    }
+
+    #[test]
+    fn pick_random_page_never_repeats_current_when_multiple_pages() {
+        for seed in 0..64 {
+            let next = pick_random_page(2, 5, seed);
+            assert!(next < 5);
+            assert_ne!(next, 2);
+        }
+        assert_eq!(pick_random_page(0, 1, 42), 0);
+        assert_eq!(pick_random_page(0, 0, 42), 0);
+    }
+
+    #[test]
+    fn strip_anchor_survives_width_and_gap_changes() {
+        let mut layout = StripLayout::new(5, 800.0, 8.0);
+        let (top2, h2) = layout.page_rect_y(2).unwrap();
+        let mid_y = top2 + h2 * 0.5;
+        let anchor = layout.capture_anchor(mid_y);
+        assert_eq!(anchor.page_index, 2);
+        assert!((anchor.page_offset_frac - 0.5).abs() < 1e-3);
+
+        layout.set_strip_width(1000.0);
+        layout.set_page_gap(32.0);
+        let restored_y = layout.resolve_anchor_y(anchor, 600.0);
+        let (new_top2, new_h2) = layout.page_rect_y(2).unwrap();
+        assert!((restored_y - (new_top2 + new_h2 * 0.5)).abs() < 1.0);
     }
 }
